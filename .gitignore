@@ -1,0 +1,19 @@
+
+*.npy
+*.pt
+*.pth
+*.pth*
+*.png
+*.pyc
+
+*.txt
+
+*/ucf_output/*
+
+/Analysis/Feats/*
+
+# GLEE/*
+
+
+*ICCV-CSCI-Person-ReID*
+*AdaFreq*
