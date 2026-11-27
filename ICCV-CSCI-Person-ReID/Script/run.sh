@@ -1,5 +1,5 @@
 conda activate pathak
-cd ~/Animal_ReID/ICCV-CSCI-Person-ReID/
+cd ~/Animal-ReID/ICCV-CSCI-Person-ReID/
 NUM_GPU=1
 PORT=12355
 RUN_NO=1
@@ -20,14 +20,22 @@ DATASET=Shark-Whale
 
 
 ########## Train Vanilla 
-# VANILL TRAIN (no color no cloth)
 SEED=1244
 CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
     train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
     OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED 
     
-    # >> ucf_output/"$DATASET"_img_nocloth-$SEED.txt    
+########## Dino 
+SEED=1244
+CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+    train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+    MODEL.NAME 'dinov3_l_cloth' \
+    OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED 
     
+
+    
+    
+     
 
 # MODEL.NAME 'eva02_img_extra_token' \    
 # MODEL.UNIFIED_DIST True

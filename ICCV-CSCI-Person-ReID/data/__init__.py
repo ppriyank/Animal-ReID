@@ -48,19 +48,19 @@ def build_dataset(config):
     return dataset
 
 
-def build_img_transforms(config):
+def build_img_transforms(config , mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]):
     transform_train = T.Compose([
         T.Resize((config.DATA.IMG_HEIGHT , config.DATA.IMG_WIDTH)),
         T.RandomCroping(p=config.AUG.RC_PROB),
         T.RandomHorizontalFlip(p=config.AUG.RF_PROB),
         T.ToTensor(),
-        T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        T.Normalize(mean=mean, std=std),
         T.RandomErasing(probability=config.AUG.RE_PROB)
     ])
     transform_test = T.Compose([
         T.Resize((config.DATA.IMG_HEIGHT , config.DATA.IMG_WIDTH)),
         T.ToTensor(),
-        T.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+        T.Normalize(mean=mean, std=std),
     ])
 
     return transform_train, transform_test

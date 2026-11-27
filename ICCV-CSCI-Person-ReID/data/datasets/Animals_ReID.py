@@ -71,7 +71,7 @@ class BASE(object):
             cam_id = cam2label[image]    
             pid = pid2label[pid]
             img = os.path.join(self.dataset_dir, image)
-            assert os.path.exists(img)
+            assert os.path.exists(img), f"Path Doesnt exist {img}"
             box = self.break_coordinates(box)
             dataset.append((img, pid, cam_id, 0, box))
             pid2clothes[pid, 0] = 1

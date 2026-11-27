@@ -12,4 +12,4 @@
 
 - Verify training code 
 
-
+- Verify Entrie pipeline for training and testing 

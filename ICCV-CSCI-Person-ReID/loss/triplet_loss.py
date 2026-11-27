@@ -62,9 +62,10 @@ def hard_example_mining(dist_mat, labels, return_inds=False):
     # Exclude self-matches
     is_pos.fill_diagonal_(False)
 
-    # Ensure valid positive and negative samples exist
-    assert is_pos.any(dim=1).all(), "Anchor without positive samples"
-    assert is_neg.any(dim=1).all(), "Anchor without negative samples"
+    # Anchors that have at least one positive AND one negative in the batch.
+    # The identity sampler can occasionally produce a batch where all samples
+    # share one ID (no negatives) -- those anchors are dropped, not asserted on.
+    valid = is_pos.any(dim=1) & is_neg.any(dim=1)
 
     # Hardest positive and negative mining
     dist_ap, p_inds = dist_mat.masked_fill(
@@ -75,8 +76,10 @@ def hard_example_mining(dist_mat, labels, return_inds=False):
         ~is_neg, float('inf')
     ).min(dim=1)
 
+    dist_ap, dist_an = dist_ap[valid], dist_an[valid]
+
     if return_inds:
-        return dist_ap, dist_an, p_inds, n_inds
+        return dist_ap, dist_an, p_inds[valid], n_inds[valid]
 
     return dist_ap, dist_an
 
@@ -101,7 +104,13 @@ class TripletLoss(object):
         dist_mat = euclidean_dist(global_feat, global_feat)
         dist_ap, dist_an = hard_example_mining(dist_mat, labels)
 
-        dist_ap *= (1.0 + self.hard_factor)
+        if dist_ap.numel() == 0:
+            # No anchor has both a positive and a negative (e.g. single-ID batch).
+            # Return a zero loss that stays attached to the graph so DDP/AMP are happy.
+            zero = global_feat.sum() * 0.0
+            return zero, dist_ap, dist_an
+
+        dist_ap *=(1.0 + self.hard_factor)
         dist_an *= (1.0 - self.hard_factor)
 
         y = dist_an.new().resize_as_(dist_an).fill_(1)
