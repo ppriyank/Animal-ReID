@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_9
+#SBATCH --job-name=M_13
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem24
+#SBATCH -C gmem32
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
@@ -24,7 +24,7 @@
 # srun --pty --gres=gpu:2 --cpus-per-gpu=8 -C gmem48 --qos=preempt bash 
 # srun --pty --gres=gpu:2 --qos=preempt --exclude=c3-4,c3-6,c2-0 -w c3-2 bash 
 # srun --pty --gres=gpu:2 --mem-per-cpu=8G -c10 --qos=preempt --nodelist=c3-2 bash 
-
+# srun --pty bash 
 
 nvidia-smi
 nvidia-smi -q | grep -i serial
@@ -44,7 +44,7 @@ mv slurm-$SLURM_JOB_ID.sh ucf_output/
 rsync -a ucf_output/slurm-$SLURM_JOB_ID.sh ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
 echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,}
 
-
+module load cuda/12.6 
 # conda activate bert
 conda activate pathak 
 conda activate pathak2
@@ -77,10 +77,10 @@ export PYTHONUTF8=1
 ROOT=/home/c3-0/datasets/Animals_ReID/
 CONFIG=configs/ltcc_eva02_l_cloth.yml
 
-# DATASET="iPanda-50"
-DATASET=Amur-Tigers
+DATASET="iPanda-50"
+# DATASET=Amur-Tigers
 # DATASET=GZCD
-# DATASET=SealID_full
+DATASET=SealID_full
 # DATASET=Shark-Whale
 
 # ########## Train Vanilla (no color no cloth)
@@ -100,16 +100,19 @@ DATASET=Amur-Tigers
 
 # ########## Train Vanilla Dinov3
 SEED=1244
-MODEL=dinov3_l_cloth
-NAME="$DATASET"_Dv3_Image
-
 MODEL=dinov3_h_cloth
 NAME="$DATASET"_DH-v3_Image
+
+# MODEL=dinov3_l_cloth
+# NAME="$DATASET"_Dv3_Image
+
 CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
     train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
     MODEL.NAME $MODEL \
     OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
-    
+
+
+echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
 ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
 WT=Dump/$NAME/"$MODEL"_best.pth
 CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \

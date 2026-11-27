@@ -31,6 +31,7 @@ conda create --name pathak2 python=3.10
 conda activate pathak2
 
 python -m pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu132
+python -m pip install torch==2.14.1 torchvision==0.29.1 --index-url https://download.pytorch.org/whl/cu126
 
 python -m pip install timm==0.9.7 matplotlib tensorboardX Ninja decord gdown termcolor scikit-learn tabulate tensorboard lmdb yacs pandas einops albumentations h5py scipy torchcontrib
 

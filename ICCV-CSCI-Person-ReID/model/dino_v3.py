@@ -94,8 +94,9 @@ class DinoV3Attention(nn.Module):
 
     def forward(self, x, rope=None):
         B, N, C = x.shape
-        bias = torch.cat((self.q_bias, self.k_bias, self.v_bias)) if self.q_bias is not None else None
-        qkv = F.linear(x, self.qkv.weight, bias)
+        qkv = self.qkv(x)  # module call so LoRA-wrapped qkv (MergedLinear) contributes its update
+        if self.q_bias is not None:
+            qkv = qkv + torch.cat((self.q_bias, self.k_bias, self.v_bias))
         q, k, v = qkv.reshape(B, N, 3, self.num_heads, -1).permute(2, 0, 3, 1, 4).unbind(0)
         if rope is not None:
             npt = self.num_prefix_tokens
@@ -157,6 +158,7 @@ class DinoV3(nn.Module):
             drop_path_rate: float = 0.,
             spatial_avg=None,
             config=None,
+            new_params=None, 
             **kwargs,  # absorbs Eva-only args from build_model (cloth, cloth_xishu, img_size, ...)
         ):
         super().__init__()
@@ -197,6 +199,7 @@ class DinoV3(nn.Module):
         self.student_mode = None
         self.teacher_mode = None
         self.ignore_list = []
+        self.new_params = new_params
         if config is not None and not config.MODEL.CLOTH_EMBED:
             self.ignore_list.append("cloth_embed")
 
@@ -258,7 +261,11 @@ class DinoV3(nn.Module):
             return feat
         return self.head(feat), feat
 
-        
+    def _print_trainable_params(self):
+        for name, param in self.named_parameters():
+            if param.requires_grad:
+                print (" === " , name, param.data.shape)
+            
 
     def load_pretrained_dinov3(self, hf_hub_id: str):
         """Load the timm-hosted DINOv3 checkpoint. Strict: every checkpoint tensor must be consumed and the only
@@ -271,6 +278,8 @@ class DinoV3(nn.Module):
         if bad_shape:
             raise RuntimeError(f'DINOv3 shape mismatch for: {bad_shape}')
         missing, unexpected = self.load_state_dict(state_dict, strict=False)
+        if self.new_params:
+            missing = [e for e in missing if not any(tag in e for tag in self.new_params)]
         new_params = [k for k in missing if not (k.startswith('head.') or k.startswith('fc_norm.'))]
         if unexpected or new_params:
             raise RuntimeError(f'DINOv3 weights not fully loaded. unexpected={unexpected} missing={new_params}')
@@ -288,10 +297,36 @@ class DinoV3(nn.Module):
         print('Loading pretrained model from {}'.format(trained_path))
 
 
+class DinoV3_LoRA(DinoV3):
+    def __init__(self, lora_rank=1, qkv_bias=False, **kwargs):
+        super().__init__(qkv_bias=qkv_bias, new_params=['lora'], **kwargs)
+        from model.utils.lora import MergedLinear , Linear
+        
+        for name, param in self.named_parameters():
+            if 'head' in name: continue 
+            if "norm" in name:continue 
+            param.requires_grad = False
+        
+        for i in range(len(self.blocks)):
+            # 3 means query , key, value 
+            # qkv bias (if any) lives in attn.q_bias / attn.v_bias, so the fused linear has none
+            # merge_weights=False: weights are never folded in on .eval(), so saved checkpoints hold the
+            # pretrained weight + separate lora_A/B and reloading never applies the delta twice
+            self.blocks[i].attn.qkv = MergedLinear(self.embed_dim, self.embed_dim * 3, r=lora_rank, enable_lora=[True, True, True], bias=False, merge_weights=False)
+            # d_value == dim (output dim happens to be transformer dim)
+            self.blocks[i].attn.proj = Linear(self.embed_dim, self.embed_dim, r=lora_rank, merge_weights=False)
+        self._print_trainable_params()
+        
 
 
-def _create_dinov3(hf_hub_id, pretrained=True, **kwargs):
-    model = DinoV3(**kwargs)
+
+
+
+def _create_dinov3(hf_hub_id, pretrained=True, use_loRA=None, **kwargs):
+    if use_loRA:
+        model = DinoV3_LoRA(**kwargs)
+    else:
+        model = DinoV3(**kwargs)
     if pretrained:
         model.load_pretrained_dinov3(hf_hub_id)
     return model

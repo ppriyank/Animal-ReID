@@ -60,9 +60,15 @@ def build_model(config,num_classes,cloth_num):
         print(" \n\n LOADING W/O PRETRAINING .... \n\n")
         pretrained = False 
 
+    # import pdb
+    # pdb.set_trace()
+    # use_loRA
+
     if 'vid' in config.MODEL.NAME:
         kwargs = dict(tim_dim=config.MODEL.TIM_DIM, e2e_train=config.TRAIN.E2E, joint=config.MODEL.Joint, spatial_avg=config.MODEL.SPATIAL_AVG, temporal_avg=config.MODEL.TEMPORAL_AVG)
         model = __factory[config.MODEL.NAME](config=config, pretrained=pretrained, num_classes=num_classes, cloth=cloth_num, cloth_xishu=config.MODEL.CLOTH_XISHU, **kwargs)
+    elif 'dinov' in config.MODEL.NAME:
+        model = __factory[config.MODEL.NAME](config=config, pretrained=pretrained, num_classes=num_classes,cloth=cloth_num,cloth_xishu=config.MODEL.CLOTH_XISHU, spatial_avg=config.MODEL.SPATIAL_AVG, use_loRA=config.MODEL.LORA)
     elif model_type == 'eva02_meta_cloth':
         model = __factory[config.MODEL.NAME](config=config, pretrained=pretrained, num_classes=num_classes, meta_dims=config.MODEL.META_DIMS,cloth=cloth_num,cloth_xishu=config.MODEL.CLOTH_XISHU)
     else:

@@ -247,3 +247,4 @@ _C.AUX_DUMP = None
 
 _C.ANIMAL_MODE = None
 _C.DATA.TIGHT_CROP = None
+_C.MODEL.LORA = None

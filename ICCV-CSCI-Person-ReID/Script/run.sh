@@ -32,6 +32,12 @@ CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_pe
     MODEL.NAME 'dinov3_l_cloth' \
     OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED 
     
+########## Dino 
+SEED=1244
+CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+    train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+    MODEL.NAME 'dinov3_l_cloth' MODEL.LORA True \
+    OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED 
 
     
     
