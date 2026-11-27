@@ -114,6 +114,7 @@ def validate(df, csv, cols_dict={}, expected_cols=None, AW_DIR=None, Groups=None
 #### OTHER
 def validate2(df, csv, expected_cols=None, AW_DIR=None,):
     # one row per image, except GZCD: one row per animal, several animals per image
+    # assert not df.duplicated(['image']).any(), f"{csv}: duplicate rows"
     assert not df.duplicated(['image', 'bbox']).any(), f"{csv}: duplicate rows"
     assert not df[expected_cols].isnull().any().any(), f"{csv}: empty cells"
 
@@ -474,10 +475,6 @@ if OTHER:
         # https://www.kaggle.com/datasets/quadeer15sh/amur-tiger-reidentification
         ('Amur Tigers',     'Amur Tigers',     amur_expected, 1887, 107),
 
-        # https://huggingface.co/datasets/imageomics/GZCD/blob/main/README.md
-        # 23 cateogries, 630 (valid) "individual_id / UUID"
-        ('GZCD',            'GZCD',            gzcd_expected, 5937, 630),
-
         # https://doi.org/10.23729/0f4a3296-3b10-40c8-9ad3-0cf00a5a4a53
         ('SealID_full',     'SealID',          under('full images/source_database/', 'full images/source_query/'), 2080, 57),
         
@@ -485,6 +482,9 @@ if OTHER:
         # ('whaleshark.coco', 'whaleshark.coco', lambda D, disk: disk, 7888, 543 ),
         ('whaleshark.coco', 'whaleshark.coco', lambda D, disk: disk, 7693, 543 ),
         
+        # https://huggingface.co/datasets/imageomics/GZCD/blob/main/README.md
+        # 23 cateogries, 630 (valid) "individual_id / UUID"
+        ('GZCD',            'GZCD',            gzcd_expected, 5937, 630),
     ]
 
     for dataset, folder, expected_fn, expected_count, expected_class in OTHER_DATASETS:

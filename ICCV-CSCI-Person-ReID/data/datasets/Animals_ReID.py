@@ -17,7 +17,8 @@ import pandas as pd
 
 
 class BASE(object):
-    def __init__(self, img_folder=None, **kwargs):
+    def __init__(self, img_folder=None, retain_box=None, **kwargs):
+        self.retain_box = retain_box
 
         ann_root = self.process_root()
         ann_file = os.path.join(ann_root, 'Datasets', self.dataset)
@@ -43,6 +44,12 @@ class BASE(object):
         self.pid2clothes = pid2clothes
 
        
+    def break_coordinates(self, point):
+        if not isinstance(point, str):  # iPanda-50 / Amur Tigers / SealID have an all-NaN bbox column
+            return None
+        point = [float(e) for e in point.split(",")]
+        return point
+
 
     def process_root(self):
         script_path = os.path.realpath(__file__)
@@ -52,20 +59,23 @@ class BASE(object):
     def _process_dir(self, ann_file, num_clothes = 1):
         df = pd.read_csv(ann_file, )
         pid2label = {e: i for i,e in enumerate(df.id.unique())}
+        cam2label = {e: i for i,e in enumerate(df.image.unique())}
+
         num_pids = len(pid2label)
         
         dataset = []
         images_info = []
         pid2clothes = np.zeros((num_pids, num_clothes))
-        cam_id = 0 
-        for image, pid in zip(df.image, df.id):
-            cam_id += 1
+        
+        for image, pid, box in zip(df.image, df.id, df.bbox):
+            cam_id = cam2label[image]    
             pid = pid2label[pid]
             img = os.path.join(self.dataset_dir, image)
             assert os.path.exists(img)
-            dataset.append((img, pid, cam_id, 0, None))
+            box = self.break_coordinates(box)
+            dataset.append((img, pid, cam_id, 0, box))
             pid2clothes[pid, 0] = 1
-        
+    
         num_imgs = len(dataset)
         return dataset, num_pids, num_imgs, num_clothes, pid2clothes
 
@@ -106,7 +116,7 @@ class GZCD(BASE):
     def __init__(self, root='data',  **kwargs):
         self.root = root
         self.dataset = 'GZCD'
-        super().__init__(img_folder=self.dataset)
+        super().__init__(img_folder=self.dataset, retain_box=True)
                 
 class SealID_full(BASE):
     def __init__(self, root='data',  **kwargs):

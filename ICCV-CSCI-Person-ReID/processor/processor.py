@@ -145,7 +145,6 @@ def train_step(cfg, model, train_loader, optimizer, optimizer_center, loss_fn, s
 
     model.train()
     for idx, data in enumerate(train_loader):
-
         samples, targets, clothes, meta, camids, text = DEFAULT_LOADER(cfg, data, )
         # save_image (normalize(samples), "temp.png")
         optimizer.zero_grad()
@@ -209,10 +208,10 @@ def eval_step(cfg, model, val_loader, evaluator_diff, evaluator_same, val_loader
         sys.exit()
 
     is_best = rank1 > best_rank1
-    best_map = max(best_map, mAP)
-    
     if is_best:
         best_rank1 = rank1
+        best_map = mAP
+
         best_epoch = epoch
         if dist.get_rank() == 0:
             logger.info("==> Best Rank-1 {:.1%}, Best Map {:.1%} achieved at epoch {}".format(best_rank1, best_map, best_epoch))
@@ -248,7 +247,7 @@ def evaluator_gen(cfg, dataset):
         evaluator = R1_mAP_eval_LaST(num_query=dataset.num_query_imgs, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM, q_length = len(dataset.query) , g_length = len(dataset.gallery))
         evaluator.reset()
     elif cfg.ANIMAL_MODE:
-        evaluator = R1_mAP_Aniamls_eval(max_rank=50, feat_norm=cfg.TEST.FEAT_NORM, length = len(dataset.test))
+        evaluator = R1_mAP_Aniamls_eval(max_rank=50, feat_norm=cfg.TEST.FEAT_NORM == 'yes', length = len(dataset.test))
         evaluator.reset()
     else:
         evaluator = R1_mAP_eval(dataset.num_query_imgs, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM, length = len(dataset.query) + len(dataset.gallery))
@@ -310,14 +309,13 @@ def do_train(cfg,
         acc_meter.reset()
 
         scheduler.step(epoch)
+        if hasattr(train_loader.sampler, 'set_epoch'):
+            train_loader.sampler.set_epoch(epoch)  # otherwise every epoch sees the identical batch order
         idx = TRAIN_step_FN(cfg, model, train_loader, optimizer, optimizer_center, loss_fn, scaler, loss_meter, acc_meter, scheduler,  epoch, train_writer=train_writer, training_mode=training_mode, **kwargs )
 
         end_time = time.time()
         time_per_batch = (end_time - start_time) / (idx + 1)
 
-        import pdb
-        pdb.set_trace()
-    
         if epoch % eval_period == 0:
             best_map, best_rank1, potential_best_epoch, best_rank1_dict, best_map_dict = eval_step(cfg, model, val_loader, evaluator_diff, evaluator_same, val_loader_same, device, epoch, rank_writer, mAP_writer, dataset,
             best_rank1_dict, best_map_dict, best_rank1, best_map, evaluator=evaluator, evaluator_general=evaluator_general, queryloader=queryloader, galleryloader=galleryloader, threshold_drop=threshold_drop)

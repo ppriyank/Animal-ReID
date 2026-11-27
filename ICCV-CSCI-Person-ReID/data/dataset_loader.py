@@ -93,6 +93,28 @@ class ImageDataset(Dataset):
                 return img, pid,camid, clothes_id,cloth_id_batch, np.asarray(aux_info).astype(np.float64), index
             return img, pid,camid, clothes_id,cloth_id_batch, np.asarray(aux_info).astype(np.float64)
         
+class ImageDataset_Crop(ImageDataset):
+    def __init__(self, padding=5, **kwargs ):
+        self.padding = padding
+        super().__init__(**kwargs)
+
+    def __getitem__(self, index):
+        img_path, pid, camid, clothes_id, box = self.dataset[index]
+        img = read_image(img_path, self.grey_scale)
+        # img.save("temp.png")
+        cloth_id_batch = torch.tensor(clothes_id, dtype=torch.int64)
+        
+        x,y,w,h = box
+        img = img.crop((x - self.padding, y - self.padding, x + w + self.padding, y + h + self.padding))
+        # img.save("temp-2.png")
+
+        if self.transform is not None:
+            img = self.transform(img)
+
+        if self.return_index:
+            return img, pid,camid, clothes_id,cloth_id_batch, np.asarray([0.0]), index
+        return img, pid,camid, clothes_id,cloth_id_batch, np.asarray([0.0])
+    
         
 class Video_as_Image(ImageDataset):
     def train_loader(self, index):

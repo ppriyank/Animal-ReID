@@ -299,9 +299,11 @@ class Eva(nn.Module):
             cls_score = self.head(feat)
             return cls_score, feat
 
-    def load_param(self, trained_path):
+    def load_param(self, trained_path, load_head=None):
         param_dict = torch.load(trained_path)
         for i in param_dict:
+            if 'head' in i and (not load_head):
+                continue 
             self.state_dict()[i.replace('module.', '')].copy_(param_dict[i])
         print('Loading pretrained model from {}'.format(trained_path))
 

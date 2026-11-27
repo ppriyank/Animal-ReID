@@ -44,6 +44,9 @@ def test_animals(cfg, model, val_loader, logger, device, epoch=None, rank_writer
     output= logger.info
 
     ## All test Features
+    # reset is required: the evaluator is reused every epoch and compute() trims to `length`,
+    # so without it every epoch silently re-scores the epoch-1 features.
+    evaluator.reset()
     extract_img_feature(model, val_loader, device=device, cfg=cfg, evaluator=evaluator)
 
     cmc, mAP, mINP, distmat, pids, _, qf, _ = evaluator.compute()

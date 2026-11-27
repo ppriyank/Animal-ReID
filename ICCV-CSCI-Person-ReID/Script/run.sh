@@ -9,8 +9,8 @@ ENV='nccl'
 ####### iPanda-50
 ROOT=/data/priyank/synthetic/Animals
 CONFIG=configs/ltcc_eva02_l_cloth.yml
-DATASET="iPanda-50"
 
+DATASET="iPanda-50"
 DATASET=Amur-Tigers
 DATASET=GZCD
 DATASET=SealID_full
@@ -18,13 +18,15 @@ DATASET=Shark-Whale
 
 
 
-################################ # PROPOSED (IMAGE COLORS) ###################################################
+
+########## Train Vanilla 
 # VANILL TRAIN (no color no cloth)
 SEED=1244
 CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
     train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
     OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED 
-    # >> ucf_output/"$DATASET"_img_nocloth-RUN-$SEED.txt    
+    
+    # >> ucf_output/"$DATASET"_img_nocloth-$SEED.txt    
     
 
 # MODEL.NAME 'eva02_img_extra_token' \    
@@ -52,7 +54,7 @@ CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_pe
  
 
 
-
+rsync -r /data/priyank/synthetic/Animals/* ucf0:/home/c3-0/datasets/Animals_ReID/
 
 
 

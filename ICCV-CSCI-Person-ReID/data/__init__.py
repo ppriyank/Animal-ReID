@@ -176,6 +176,9 @@ def build_dataloader(config, local_rank=None, teacher_mode=None, eval_mode=None)
         if dataset_fix:
             IMAGE_DATASET = ImageDataset_fixes
 
+        if config.DATA.DATASET == 'GZCD' or config.DATA.TIGHT_CROP:
+            IMAGE_DATASET = ImageDataset_Crop
+    
         trainloader = DataLoaderX(dataset=IMAGE_DATASET(dataset=dataset.train, transform=transform_train,aux_info=config.DATA.AUX_INFO, train=True, **kwargs ),
                                 sampler=train_sampler,
                                 batch_size=config.DATA.BATCH_SIZE, num_workers=config.DATA.NUM_WORKERS,

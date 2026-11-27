@@ -66,8 +66,14 @@ def eval_func(distmat, q_pids, g_pids, q_camids, g_camids,  max_rank=50, exclude
 
         # remove gallery samples that have the same pid and camid with query
         order = indices[q_idx]  # select one row
-        remove = (g_pids[order] == q_pid) & (g_camids[order] == q_camid)
-        remove = (g_camids[order] == 7)   #Run Animal ReID
+        if exclude_self:
+            # Animal ReID leave-one-out: camid = source photo (Animals_ReID.py, cam2label).
+            # Never compare a query with anything cropped from the same photo, whatever its id
+            # (GZCD has several boxes per photo). Other datasets have one row per photo, so
+            # this only drops self, which is already excluded above.
+            remove = (g_camids[order] == q_camid)
+        else:
+            remove = (g_pids[order] == q_pid) & (g_camids[order] == q_camid)
         keep = np.invert(remove)
         matches = (g_pids[order] == q_pid).astype(np.int32)
         # compute cmc curve

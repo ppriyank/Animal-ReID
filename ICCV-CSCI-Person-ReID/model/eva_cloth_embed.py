@@ -903,6 +903,8 @@ class Eva(nn.Module):
         for i in param_dict:
             param_key = i.replace('module.', '')
             if param_key in self.ignore_list:continue 
+            if 'head' in i and (not load_head):
+                continue
             self.state_dict()[ param_key ].copy_(param_dict[i])
         print('Loading pretrained model from {}'.format(trained_path))
 
