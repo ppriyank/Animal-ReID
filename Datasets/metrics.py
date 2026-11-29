@@ -8,23 +8,26 @@ import csv
 def euclidean_distance(qf, gf):
     m = qf.shape[0]
     n = gf.shape[0]
-    dist_mat = torch.pow(qf, 2).sum(dim=1, keepdim=True).expand(m, n) + \
-               torch.pow(gf, 2).sum(dim=1, keepdim=True).expand(n, m).t()
-    dist_mat.addmm_(1, -2, qf, gf.t())
+    # dist_mat = torch.pow(qf, 2).sum(dim=1, keepdim=True).expand(m, n) + \
+            #    torch.pow(gf, 2).sum(dim=1, keepdim=True).expand(n, m).t()
+    # dist_mat.addmm_(1, -2, qf, gf.t())
+    # return dist_mat.cpu().numpy()
+
+    return torch.cdist(qf, gf, p=2).cpu().numpy()
+    
+
+
+def cosine_similarity(qf, gf, eps = 1e-7):
+    
+    qf = torch.nn.functional.normalize(qf, p=2, dim=1, eps=eps)
+    gf = torch.nn.functional.normalize(gf, p=2, dim=1, eps=eps)
+
+    similarity = qf.mm(gf.t())
+    similarity = similarity.clamp(-1 + eps, 1 - eps)
+
+    dist_mat = torch.acos(similarity)
+
     return dist_mat.cpu().numpy()
-
-def cosine_similarity(qf, gf):
-    epsilon = 0.00001
-    dist_mat = qf.mm(gf.t())
-    qf_norm = torch.norm(qf, p=2, dim=1, keepdim=True)  # mx1
-    gf_norm = torch.norm(gf, p=2, dim=1, keepdim=True)  # nx1
-    qg_normdot = qf_norm.mm(gf_norm.t())
-
-    dist_mat = dist_mat.mul(1 / qg_normdot).cpu().numpy()
-    dist_mat = np.clip(dist_mat, -1 + epsilon, 1 - epsilon)
-    dist_mat = np.arccos(dist_mat)
-    return dist_mat
-
 
 
 def eval_func(distmat, q_pids, g_pids, q_camids, g_camids,  max_rank=50, exclude_self=False):
@@ -66,14 +69,7 @@ def eval_func(distmat, q_pids, g_pids, q_camids, g_camids,  max_rank=50, exclude
 
         # remove gallery samples that have the same pid and camid with query
         order = indices[q_idx]  # select one row
-        if exclude_self:
-            # Animal ReID leave-one-out: camid = source photo (Animals_ReID.py, cam2label).
-            # Never compare a query with anything cropped from the same photo, whatever its id
-            # (GZCD has several boxes per photo). Other datasets have one row per photo, so
-            # this only drops self, which is already excluded above.
-            remove = (g_camids[order] == q_camid)
-        else:
-            remove = (g_pids[order] == q_pid) & (g_camids[order] == q_camid)
+        remove = (g_pids[order] == q_pid) & (g_camids[order] == q_camid)
         keep = np.invert(remove)
         matches = (g_pids[order] == q_pid).astype(np.int32)
         # compute cmc curve
@@ -92,8 +88,10 @@ def eval_func(distmat, q_pids, g_pids, q_camids, g_camids,  max_rank=50, exclude
         all_INP.append(inp)
 
         cmc[cmc > 1] = 1
-
-        all_cmc.append(cmc[:max_rank])
+        cmc = cmc[:max_rank]
+        if len(cmc) < max_rank:
+            cmc = np.pad( cmc, (0, max_rank - len(cmc)), mode='edge')            
+        all_cmc.append(cmc)
         num_valid_q += 1.
 
 
@@ -180,6 +178,7 @@ class R1_mAP_Aniamls_eval():
         camids = camids.numpy()
 
         if self.leave_one_out:
+            assert self.reranking is False, "Reanking is not established"
             # every sample is a query; gallery = all samples (self is excluded in eval_func)
             print('=> Leave-one-out evaluation over {} test features'.format(feats.shape[0]))
             qf, q_pids, q_camids = feats, pids, camids
@@ -208,5 +207,6 @@ class R1_mAP_Aniamls_eval():
 
         self.mINP = mINP
         # same 7-tuple as utils.metrics.R1_mAP_eval in ICCV-CSCI-Person-ReID; mINP is in self.mINP
+        self.reset()
         return cmc, mAP, mINP, distmat, pids, camids, qf, gf
 

@@ -27,6 +27,7 @@ __factory = {
     'SealID_full': SealID_full, 
     'Shark-Whale': Shark_Whale,
     'Pigeons': Pigeons,
+    'Dog': Petface_Dog, 
 }
 
 

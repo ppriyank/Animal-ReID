@@ -12,7 +12,7 @@ For every log the "final" number is chosen as:
 
 Re-run any time new logs appear:
     python parse_results.py                       # reads ../ucf_output/Done
-    python parse_results.py --log_dir path/to/Done --csv out.csv
+    python parse_results.py --log_dir path/to/Done --csv out.csv --md   # also dump CSV / markdown
 """
 import argparse
 import csv
@@ -20,7 +20,7 @@ import os
 import re
 import sys
 
-DATASETS = ["iPanda-50", "Amur-Tigers", "GZCD", "SealID_full", "Shark-Whale"]
+DATASETS = ["iPanda-50", "Amur-Tigers", "GZCD", "SealID_full", "Shark-Whale", "Pigeons", "Dog"]
 # filename prefixes that map onto a canonical dataset name
 DATASET_ALIASES = {"SealID": "SealID_full"}
 METRICS = ["top1", "top5", "mAP", "mINP"]
@@ -31,6 +31,19 @@ RE_MINP = re.compile(r"mINP:\s*([\d.]+)%")
 RE_BEST = re.compile(r"Best Rank-1\s*([\d.]+)%,\s*Best Map\s*([\d.]+)%")
 RE_EVAL = re.compile(r"==> EVAL: Rank-1")
 
+# Published SOTA per dataset, values in SOTA_METRICS order. Shown as the first row, not ranked.
+SOTA_METRICS = ["mAP", "top1", "mINP"]
+SOTA = {
+    "iPanda-50": [44.5, 93.1, 12.5],
+    "Elephant": [30.4, 58.0, 9.3],
+    "SealID_full": [51.5, 87.4, 14.4],
+    "GZCD": [16.8, 27.4, 7.7],
+    "Shark-Whale": [24.3, 68.4, 5.6],
+    "Amur-Tigers": [66.3, 98.5, 33.4],
+    "Pigeons": [73.8, 99.1, 19.8],
+    "Giraffe": [49.1, 47.8, 40.2],
+}
+SOTA_ROW = "SOTA"
 
 def split_name(fname):
     stem = os.path.splitext(fname)[0]
@@ -83,10 +96,17 @@ def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
     ap.add_argument("--log_dir", nargs="?", default=os.path.join(here, "..", "ucf_output", "Done"))
-    ap.add_argument("--csv", default=None, help="CSV output path (default: <log_dir>/../results_table.csv)")
-    ap.add_argument("--no-tag", action="store_true", help="hide T/B/* source tags")
+    ap.add_argument("--csv", nargs="?", const="", default=None,
+                    help="write CSV (optional path, default: <log_dir>/../results_table.csv)")
+    ap.add_argument("--md", nargs="?", const="", default=None,
+                    help="write markdown (optional path, default: <log_dir>/../results_table.md)")
+    ap.add_argument("--no_sota", action="store_true", help="hide the SOTA reference row")
+    ap.add_argument("--tag", action="store_true", help="show B/* source tags next to mINP")
     args = ap.parse_args()
-    csv_path = args.csv or os.path.join(os.path.dirname(os.path.abspath(args.log_dir)), "results_table.csv")
+    args.no_tag = not args.tag
+    default_base = os.path.join(os.path.dirname(os.path.abspath(args.log_dir)), "results_table")
+    csv_path = (args.csv or default_base + ".csv") if args.csv is not None else None
+    md_path = (args.md or default_base + ".md") if args.md is not None else None
 
     # ---- collect logs recursively, grouped by subfolder ----
     log_dir = os.path.abspath(args.log_dir)
@@ -128,22 +148,34 @@ def main():
             models.append(name)
         table[(name, ds)] = (res, tag)
 
+    # ---- SOTA reference row (first row; only metrics that are reported) ----
+    sota_ds = [] if args.no_sota else [d for d in DATASETS if d in SOTA]
+    if sota_ds:
+        models.insert(0, SOTA_ROW)
+        for d in sota_ds:
+            table[(SOTA_ROW, d)] = (dict(zip(SOTA_METRICS, SOTA[d])), "T")
+
+    def val(model, d, m):
+        res = table.get((model, d), (None, None))[0]
+        return None if res is None else res.get(m)
+
     # ---- CSV (one header row with dataset/metric pairs) ----
-    with open(csv_path, "w", newline="") as f:
-        w = csv.writer(f)
-        w.writerow(["Model"] + [f"{d}/{m}" for d in DATASETS for m in METRICS])
-        for model in models:
-            row = [model]
-            for d in DATASETS:
-                res = table.get((model, d), (None, None))[0]
-                row += [res[m] if res else "" for m in METRICS]
-            w.writerow(row)
+    if csv_path:
+        with open(csv_path, "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["Model"] + [f"{d}/{m}" for d in DATASETS for m in METRICS])
+            for model in models:
+                row = [model]
+                for d in DATASETS:
+                    row += ["" if val(model, d, m) is None else val(model, d, m) for m in METRICS]
+                w.writerow(row)
 
     # ---- rank each (dataset, metric) column: 1 = highest, 2 = second highest (ties share a rank) ----
     rank = {}
     for d in DATASETS:
         for m in METRICS:
-            vals = sorted({round(table[(mo, d)][0][m], 1) for mo in models if (mo, d) in table}, reverse=True)
+            vals = sorted({round(val(mo, d, m), 1) for mo in models
+                           if mo != SOTA_ROW and val(mo, d, m) is not None}, reverse=True)
             for r, v in enumerate(vals[:2], 1):
                 rank[(d, m, v)] = r
 
@@ -151,40 +183,44 @@ def main():
         """Box-drawn table for the terminal: dataset names centred over their metric columns,
         '┃' between datasets, '│' between metrics, ANSI green/yellow for best/2nd best."""
         ansi = {1: "\033[1;32m", 2: "\033[1;33m"}
+        ansi_minp = {1: "\033[1;31m", 2: "\033[1;34m"}  # mINP: red = best, blue = 2nd
         has_tag = not args.no_tag and any(t != "T" for _, t in table.values())
         tag_w = 2 if has_tag else 0              # room for " B" / " *"
         # metric column widths: just wide enough for the name and the widest value
-        mw = [max([len(m)] + [len(f"{res[m]:.1f}") for res, _ in table.values()]) for m in METRICS]
+        mw = [max([len(m)] + [len(f"{res[m]:.1f}") for res, _ in table.values() if m in res]) for m in METRICS]
         mw[-1] += tag_w
         mod_w = max(len("Model"), *(len(m) for m in models))
-        grp_w = sum(mw) + 3 * (len(METRICS) - 1)  # width of one dataset group
+        sep = "│"                                 # between metrics (no padding, keeps table narrow)
+        grp_w = sum(mw) + len(sep) * (len(METRICS) - 1)  # width of one dataset group
         grp_w = max(grp_w, *(len(d) for d in DATASETS))
 
         def group(cells):
-            return " │ ".join(cells)
+            return sep.join(cells)
 
         def line(first, groups):
-            return f" {first} ┃ " + " ┃ ".join(groups) + " "
+            return f"{first} ┃" + "┃".join(groups)
 
         def cell(model, d, i, m):
             res, tag = table.get((model, d), (None, None))
             last = i == len(METRICS) - 1
             tw = tag_w if last else 0                # value right-aligned, tag left-aligned after it
-            if res is None:
+            if res is None or m not in res:
                 return "-".rjust(mw[i] - tw - 2).ljust(mw[i])
             txt = f"{res[m]:.1f}"
+            r = None if model == SOTA_ROW else rank.get((d, m, round(res[m], 1)))
             t = f" {tag}" if last and tag != "T" and not args.no_tag else ""
             plain = txt.rjust(mw[i] - tw) + t.ljust(tw)
-            r = rank.get((d, m, round(res[m], 1)))
             if color and r:
-                plain = plain.replace(txt, f"{ansi[r]}{txt}\033[0m", 1)
+                c = ansi_minp[r] if m == "mINP" else ansi[r]
+                plain = plain.replace(txt, f"{c}{txt}\033[0m", 1)
             return plain
 
-        rule = lambda ch, cross: ch * (mod_w + 2) + cross + cross.join([ch * (grp_w + 2)] * len(DATASETS))
+        rule = lambda ch, cross: ch * (mod_w + 1) + cross + cross.join([ch * grp_w] * len(DATASETS))
         out = [
             line("Model".ljust(mod_w), [d.center(grp_w) for d in DATASETS]),
             line(" " * mod_w, [group([m.rjust(w - (tag_w if j == len(METRICS) - 1 else 0)).ljust(w)
-                                      for j, (m, w) in enumerate(zip(METRICS, mw))]).ljust(grp_w)
+                                      for j, (m, w) in enumerate(zip(METRICS, mw))])
+                               + " " * (grp_w - (sum(mw) + len(sep) * (len(METRICS) - 1)))
                                for _ in DATASETS]),
             rule("━", "╋"),
         ]
@@ -192,10 +228,13 @@ def main():
             out.append(line(model.ljust(mod_w),
                             [group([cell(model, d, i, m) for i, m in enumerate(METRICS)]).ljust(grp_w)
                              for d in DATASETS]))
-        legend = "green = best, yellow = 2nd best per column" if color else "ranked per column"
-        return "\n".join([legend, "", *out, "",
-                          "B = best val epoch, no test run yet; * = run still in progress; "
-                          "no tag = test-mode EVAL"])
+            if model == SOTA_ROW:
+                out.append(rule("─", "╂"))
+        legend = ("green = best, yellow = 2nd best per column (mINP: red = best, blue = 2nd)"
+                  if color else "ranked per column")
+        notes = ["", "B = best val epoch, no test run yet; * = run still in progress; "
+                     "no tag = test-mode EVAL"] if args.tag else []
+        return "\n".join([legend, "", *out, *notes])
 
 
     def to_preview_md():
@@ -214,30 +253,35 @@ def main():
                 res, tag = table.get((model, d), (None, None))
                 row.append(SEP)
                 for i, m in enumerate(METRICS):
-                    if res is None:
+                    if res is None or m not in res:
                         row.append("-")
                         continue
                     txt = f"{res[m]:.1f}"
+                    if model == SOTA_ROW:
+                        row.append(f"*{txt}*")
+                        continue
                     r = rank.get((d, m, round(res[m], 1)))
                     if r:
-                        txt = f"$\\color{{{colors[r]}}}{{\\textbf{{{txt}}}}}$"
+                        c = {1: "red", 2: "blue"}[r] if m == "mINP" else colors[r]
+                        txt = f"$\\color{{{c}}}{{\\textbf{{{txt}}}}}$"
                     if i == len(METRICS) - 1 and tag != "T" and not args.no_tag:
                         txt += f" ({tag})"
                     row.append(txt)
             lines.append("| " + " | ".join(row) + " |")
         return "\n".join([
-            "Green = best, orange = 2nd best per column.", "",
-            *lines, "",
-            "(B) = best val epoch, no test run yet; (*) = run still in progress; no tag = test-mode EVAL",
+            "Green = best, orange = 2nd best per column (mINP: red = best, blue = 2nd).", "",
+            *lines,
+            *(["", "(B) = best val epoch, no test run yet; (*) = run still in progress; "
+                   "no tag = test-mode EVAL"] if args.tag else []),
         ])
 
-    md = to_preview_md()
     print(to_terminal(sys.stdout.isatty()))
-    md_path = os.path.splitext(csv_path)[0] + ".md"
-    with open(md_path, "w") as f:
-        f.write(md + "\n")
-    print(f"\nMarkdown written to {md_path}")
-    print(f"CSV written to {csv_path}")
+    if md_path:
+        with open(md_path, "w") as f:
+            f.write(to_preview_md() + "\n")
+        print(f"\nMarkdown written to {md_path}")
+    if csv_path:
+        print(f"CSV written to {csv_path}")
     if skipped:
         print("Skipped (unknown dataset or no results): " + ", ".join(skipped), file=sys.stderr)
 

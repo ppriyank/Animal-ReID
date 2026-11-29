@@ -6,6 +6,11 @@ import importlib.util
 from PIL import Image, ImageDraw
 import numpy as np 
 
+
+def fmt_box(bbox):
+    """x,y,w,h as split.py writes it: up to 2 decimals, trailing zeros dropped (12, 12.5, 12.34)."""
+    return ",".join(f"{round(float(v), 2) + 0.0:.2f}".rstrip("0").rstrip(".") for v in bbox)
+
 ROOT = "/data/priyank/synthetic/Animals"
 HERE = os.path.dirname(os.path.abspath(__file__))
 ANIMAL_WEB = False
@@ -240,14 +245,14 @@ if ANIMAL_POSE:
     expected_cols = ['image', 'id', 'species', 'bbox'] + Groups
     cols_dict= {e : len(v[0]) for e,v in PART_GROUPS.items()}
 
-    # raw keypoints per animal, keyed by (file name, bbox as written by split.py: rounded x,y,w,h)
+    # raw keypoints per animal, keyed by (file name, bbox as written by split.py: x,y,w,h to 2 decimals)
     # an image can hold several animals; within one image the bboxes are unique
     import json
     kp_json = json.load(open(os.path.join(AW_DIR, 'keypoints.json')))
     ap_ann = {}
     for a in kp_json['annotations']:
         x0, y0, x1, y1 = map(float, a['bbox'])  # json bbox is x0, y0, x1, y1
-        key = (kp_json['images'][str(a['image_id'])], f"{round(x0)},{round(y0)},{round(x1 - x0)},{round(y1 - y0)}")
+        key = (kp_json['images'][str(a['image_id'])], fmt_box([x0, y0, x1 - x0, y1 - y0]))
         assert key not in ap_ann, f"Animal_Pose: two annotations share {key}"
         ap_ann[key] = a['keypoints']
     ap_raw = lambda r: ap_ann[(os.path.basename(r.image), r.bbox)]
@@ -327,7 +332,7 @@ if CUB_200_2011:
     CUB_DIR = os.path.join(AW_DIR, 'CUB_200_2011')
     table = lambda n: [l.split() for l in open(os.path.join(CUB_DIR, n)) if l.strip()]
     cub_path = {i: f"CUB_200_2011/images/{p}" for i, p in table('images.txt')}
-    cub_bbox = {cub_path[r[0]]: ",".join(str(round(float(v))) for v in r[1:]) for r in table('bounding_boxes.txt')}  # x,y,w,h
+    cub_bbox = {cub_path[r[0]]: fmt_box(r[1:]) for r in table('bounding_boxes.txt')}  # x,y,w,h
     cub_ann = {p: [[0.0, 0.0, 0]] * LANDMARK_POINTS for p in cub_path.values()}
     for img_id, pid, x, y, v in table('parts/part_locs.txt'):
         kp = list(cub_ann[cub_path[img_id]])
@@ -354,7 +359,7 @@ if CUB_200_2011:
     # 70/30 ratio of images
     frac = len(tr) / (len(tr) + len(te))
     assert 0.68 <= frac <= 0.72, f"CUB-200-2011: train fraction {frac:.3f}"
-    # every csv bbox is the image's bounding_boxes.txt entry (rounded x,y,w,h)
+    # every csv bbox is the image's bounding_boxes.txt entry (x,y,w,h to 2 decimals)
     both = pd.concat([tr, te])
     bad = [i for i, b in zip(both.image, both.bbox) if cub_bbox[i] != b]
     assert not bad, f"CUB-200-2011: {len(bad)} bboxes differ from bounding_boxes.txt, e.g. {bad[0]}"
@@ -399,11 +404,11 @@ if DogFLW:
     dog_raw = lambda r: dog_ann[r.image]['landmarks']
 
     def dog_bbox(b):
-        """json x0,y0,x1,y1 -> csv "x,y,w,h" (rounded); None when the label has no box."""
+        """json x0,y0,x1,y1 -> csv "x,y,w,h" (2 decimals); None when the label has no box."""
         if len(b) != 4 or not all(str(v).strip() for v in b):
             return None
         x0, y0, x1, y1 = map(float, b)
-        return f"{round(x0)},{round(y0)},{round(x1 - x0)},{round(y1 - y0)}"
+        return fmt_box([x0, y0, x1 - x0, y1 - y0])
 
     # ---- train vs test ----
     # ids are dog breeds (shared across images), so only the images must be unique
@@ -507,8 +512,19 @@ if OTHER:
         shared = set(tr.image) & set(te.image)
         assert len(shared) == 0, f"{dataset}: {len(shared)} images in both train and tes; (different animals of the same image), e.g. {sorted(shared)[0]}"
 
+        # optional val.csv (9:1 of the original train): disjoint from train and test, by id and by image
+        val_path = f'Datasets/{dataset}/val.csv'
+        va = pd.read_csv(val_path) if os.path.isfile(val_path) else tr.iloc[:0]
+        if len(va):
+            validate2(va, csv=f'{dataset}_val', expected_cols=expected_cols, AW_DIR=AW_DIR)
+            for name, other in (('train', tr), ('test', te)):
+                assert not set(va.id) & set(other.id), f"{dataset}: id in both val and {name}"
+                assert not set(va.image) & set(other.image), f"{dataset}: image in both val and {name}"
+            vfrac = len(set(tr.id)) / (len(set(tr.id)) + len(set(va.id)))
+            print(f"     {dataset}: val {len(va)} images / {va.id.nunique()} ids; train share of train+val ids {vfrac:.3f}")
+
         # together the splits cover every image that should be there (see OTHER_DATASETS), all on disk
-        both = pd.concat([tr, te])
+        both = pd.concat([tr, va, te])
         assert len(both) == expected_count, f"{dataset}: images ({len(both)}) doesnt match reported vals {expected_count}"
         assert both.id.nunique() == expected_class, f"{dataset}: images ({both.id.nunique()}) doesnt match reported vals {expected_class}#"
 

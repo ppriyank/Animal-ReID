@@ -227,7 +227,7 @@ ENV/
 *slurm*
 *.pth*
 *.pkl
-*.csv
+# *.csv
 
 *Dumps/*
 *.png
@@ -236,3 +236,4 @@ ENV/
 
 # *ICCV-CSCI-Person-ReID*
 *AdaFreq*
+*RotTrans* 

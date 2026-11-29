@@ -17,7 +17,7 @@ import pandas as pd
 
 
 class BASE(object):
-    def __init__(self, img_folder=None, retain_box=None, **kwargs):
+    def __init__(self, img_folder=None, retain_box=None, test_mode=None, **kwargs):
         self.retain_box = retain_box
 
         ann_root = self.process_root()
@@ -25,7 +25,11 @@ class BASE(object):
         self.dataset_dir = osp.join(self.root, img_folder)
 
         train_ann = os.path.join(ann_file, 'train.csv')
-        test_ann = os.path.join(ann_file, 'test.csv')
+        if test_mode:
+            test_ann = os.path.join(ann_file, 'test.csv')
+        else:
+            test_ann = os.path.join(ann_file, 'val.csv')
+        
 
         train, num_train_pids, num_train_imgs, num_train_clothes, pid2clothes = \
             self._process_dir(train_ann)
@@ -42,14 +46,12 @@ class BASE(object):
         self.num_train_clothes = num_train_clothes
         self.num_test_imgs = num_test_imgs
         self.pid2clothes = pid2clothes
-
        
     def break_coordinates(self, point):
         if not isinstance(point, str):  # iPanda-50 / Amur Tigers / SealID have an all-NaN bbox column
             return None
         point = [float(e) for e in point.split(",")]
         return point
-
 
     def process_root(self):
         script_path = os.path.realpath(__file__)
@@ -101,43 +103,55 @@ class BASE(object):
     
 
 class iPanda_50(BASE):
-    def __init__(self, root='data',  **kwargs):
+    def __init__(self, root='data', test_mode=None, **kwargs):
         self.root = root
         self.dataset = 'iPanda-50'
-        super().__init__(img_folder=self.dataset)
+        super().__init__(img_folder=self.dataset, test_mode=test_mode)
         
 class Amur_Tigers(BASE):
-    def __init__(self, root='data',  **kwargs):
+    def __init__(self, root='data', test_mode=None,  **kwargs):
         self.root = root
         self.dataset = 'Amur Tigers'
-        super().__init__(img_folder=self.dataset)
+        super().__init__(img_folder=self.dataset, test_mode=test_mode)
         
+class SealID_full(BASE):
+    def __init__(self, root='data', test_mode=None,  **kwargs):
+        self.root = root
+        self.dataset = 'SealID_full'
+        super().__init__(img_folder='SealID', test_mode=test_mode)
+
+
 class GZCD(BASE):
     def __init__(self, root='data',  **kwargs):
         self.root = root
         self.dataset = 'GZCD'
-        super().__init__(img_folder=self.dataset, retain_box=True)
-                
-class SealID_full(BASE):
-    def __init__(self, root='data',  **kwargs):
-        self.root = root
-        self.dataset = 'SealID_full'
-        super().__init__(img_folder='SealID')
-                
+        super().__init__(img_folder=self.dataset, retain_box=True, test_mode=True)
+                                
 class Shark_Whale(BASE):
     def __init__(self, root='data',  **kwargs):
         self.root = root
         self.dataset = 'whaleshark.coco'
-        super().__init__(img_folder=self.dataset)
+        super().__init__(img_folder=self.dataset, test_mode=True)
                      
         
 class Pigeons(BASE):
     def __init__(self, root='data',  **kwargs):
         self.root = root
         self.dataset = 'Pigeons'
-        super().__init__(img_folder=self.dataset)
+        super().__init__(img_folder=self.dataset, test_mode=True)
+                     
+class Petface_Dog(BASE):
+    def __init__(self, root='data', test_mode=None, **kwargs):
+        self.root = root
+        self.dataset = 'Petface_dog'
+        super().__init__(img_folder='Petface', test_mode=test_mode)
                      
         
+            
+        
+    
+
+            
             
         
     

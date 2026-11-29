@@ -17,3 +17,17 @@
 - Verify pigeon data 
 
 - Verify Pets 
+
+- Verify "verify script testing everything"
+
+- Verify evaluation metrics code 
+
+
+
+
+
+
+### Fixed Evaluations 
+- R1_mAP_Aniamls_eval -- > R1_mAP_Animals_eval
+
+

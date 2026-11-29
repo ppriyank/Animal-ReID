@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_7
+#SBATCH --job-name=M_27
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem48
+#SBATCH -C gmem32
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
@@ -84,25 +84,26 @@ DATASET=SealID_full
 DATASET=Shark-Whale
 SEED=1244
 # items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
-items=("Pigeons")
+items=("iPanda-50" "Amur-Tigers" "GZCD")
+# items=("Pigeons" "Dog")
 
 MODEL=dinov3_l_cloth
-NAME=Dv3_Image
+NAME_TAG=Dv3_Image
 
-# MODEL=dinov3_h_cloth
-# NAME=DH-v3_Image
-
-# MODEL=dinov3_s_cloth
-# NAME=Dv3-S-Image
+MODEL=dinov3_h_cloth
+NAME_TAG=DH-v3_Image
 
 # MODEL=dinov3_b_cloth
-# NAME=Dv3-B-Image
+# NAME_TAG=Dv3-B-Image
+
+# MODEL=dinov3_s_cloth
+# NAME_TAG=Dv3-S-Image
 
 # MODEL=dinov2_l_cloth
-# NAME=Dv2_Image
+# NAME_TAG=Dv2_Image
 
 # MODEL=dinov2_b_cloth
-# NAME=Dv2-B-Image
+# NAME_TAG=Dv2-B-Image
 
 # MODEL=dinov2_s_cloth
 # NAME_TAG=Dv2-S-Image
@@ -128,23 +129,23 @@ for DATASET in "${items[@]}"; do
 done
 
 
-# ########## Train EVA-L
-for DATASET in "${items[@]}"; do
-    echo "$DATASET"
-    NAME="$DATASET"_ONLY_IMG
+# # ########## Train EVA-L
+# for DATASET in "${items[@]}"; do
+#     echo "$DATASET"
+#     NAME="$DATASET"_ONLY_IMG
     
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-        OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
+#     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+#         train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+#         OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
 
-    echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
-    ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
-    WT=Dump/$NAME/eva02_l_cloth_best.pth
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-        DATA.TEST_BATCH 10 \
-        TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
-done
+#     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
+#     ########## EVAL 
+#     WT=Dump/$NAME/eva02_l_cloth_best.pth
+#     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+#         train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+#         DATA.TEST_BATCH 10 \
+#         TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
+# done
 
 
 
@@ -163,7 +164,6 @@ done
 #     MODEL.NAME $MODEL MODEL.LORA True \
 #     OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
 
-
 # echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
 # ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
 # WT=Dump/$NAME/"$MODEL"_best.pth
@@ -173,10 +173,8 @@ done
 #     TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
 
 
-
+# srun --pty bash 
 rsync -a ucf_output/* ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
-
-
 
 
 
@@ -187,10 +185,4 @@ rsync -a ucf_output/* ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
 
 # rsync -r /data/priyank/synthetic/Animals/Pigeons ucf0:/home/c3-0/datasets/Animals_ReID/
 # rsync -r ~/Animal-ReID/Datasets/Pigeons ucf0:~/Animal-ReID/Datasets/
-# rsync -r ~/Animal-ReID/Datasets/Petface_dog ucf0:~/Animal-ReID/Datasets/
-# rsync -r /data/priyank/synthetic/Animals/Petface ucf0:/home/c3-0/datasets/Animals_ReID/
-# cp -r /data/priyank/synthetic/Animals/Petface/images/dog/000003 ./
-
-
-
 # https://github.com/LucyKuncheva/Animal-Identification-from-Video

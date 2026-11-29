@@ -1,13 +1,12 @@
-dataset,train_ids,test_ids,train_imgs,test_imgs,missing_files
-Amur Tigers,75,32,1414,473,0
-Animal_Pose,3223,1382,4205,1869,0
-AnimalWeb,15713,6738,15713,6738,0
-CUB-200-2011,200,200,8252,3536,0
-DogFLW,120,120,3034,1301,0
-GZCD,441,189,4623,1314,0
-iPanda-50,35,15,4317,2557,0
-Pigeons,41,17,9000,3671,0
-Petface_dog,50129,21484,192395,82673,0
-SealID_full,40,17,1490,590,0
-SealID_patches,43,18,4223,2330,0
-whaleshark.coco,380,163,5773,1920,0
+dataset,train_ids,val_ids,test_ids,train_imgs,val_imgs,test_imgs,missing_files
+Amur Tigers,68,7,32,1307,107,473,0
+Animal_Pose,3223,,1382,4205,,1869,0
+AnimalWeb,15717,,6734,15717,,6734,0
+CUB-200-2011,200,,200,8252,,3536,0
+DogFLW,120,,120,3034,,1301,0
+GZCD,400,41,189,4288,335,1314,0
+iPanda-50,32,3,15,3957,360,2557,0
+Pigeons,41,,17,9000,,3671,0
+Petface_dog,45116,5013,21484,173207,19329,82532,0
+SealID_full,36,4,17,1236,254,590,0
+whaleshark.coco,380,,163,5773,,1920,0
