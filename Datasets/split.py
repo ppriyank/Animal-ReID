@@ -25,6 +25,9 @@ Identity used per dataset:
 
   GZCD             individual_id (annotations without one are skipped)
   iPanda-50        panda folder
+  Petface_dog      dog folder (all 71613 dogs; the official closed-set split is not used),
+                   extra columns breed, gender
+  Pigeons          pigeon id from Pigeons/annotations.csv (one image per box crop, 58 ids over 3 videos)
   SealID           seal class_id; full images and patches are split separately
   whaleshark.coco  annotation "name"
 """
@@ -191,6 +194,36 @@ def ipanda(d):
     return out
 
 
+def pigeons(d):
+    """One crop per bounding box (built by Pigeons/prepare_pigeons.py); the image is already
+    the crop, so no bbox. Ids are disjoint across the curb/ground/square videos."""
+    with open(os.path.join(d, "annotations.csv")) as f:
+        return [rec(r["path"], r["id"], "pigeon") for r in csv.DictReader(f)]
+
+
+def petface_dog(d):
+    """Every PetFace dog image, id = dog folder. The official lists (train.csv, reidentification.csv,
+    val.txt, test.txt) are pooled only to enumerate the images; together they cover all of them.
+    Breed and gender come from raw/annotations/dog.csv ("Name" = dog folder)."""
+    with open(os.path.join(d, "raw/annotations/dog.csv")) as f:
+        ann = {r["Name"]: r for r in csv.DictReader(f)}
+    s = os.path.join(d, "raw/splits/dog")
+    files = []
+    for fname in ("train.csv", "reidentification.csv"):
+        with open(os.path.join(s, fname)) as f:
+            files += [r["filename"] for r in csv.DictReader(f)]
+    for fname in ("val.txt", "test.txt"):
+        with open(os.path.join(s, fname)) as f:
+            files += [l.strip() for l in f if l.strip()]
+    out = []
+    for p in sorted(set(files)):
+        dog = p.split("/")[1]
+        x = rec(f"images/{p}", dog, "dog")
+        x["breed"], x["gender"] = ann[dog]["Breed"], ann[dog]["Gender"]
+        out.append(x)
+    return out
+
+
 def sealid_full(d):
     out = []
     with open(os.path.join(d, "full images/annotation.csv")) as f:
@@ -306,6 +339,8 @@ DATASETS = [
     ("DogFLW", "DogFLW", dogflw, True),
     ("GZCD", "GZCD", gzcd, False),
     ("iPanda-50", "iPanda-50", ipanda, False),
+    ("Pigeons", "Pigeons", pigeons, False),
+    ("Petface_dog", "Petface", petface_dog, False),
     ("SealID_full", "SealID", sealid_full, False),
     ("SealID_patches", "SealID", sealid_patches, False),
     ("whaleshark.coco", "whaleshark.coco", whaleshark, False),

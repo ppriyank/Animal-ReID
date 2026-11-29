@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_13
+#SBATCH --job-name=M_7
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem32
+#SBATCH -C gmem48
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
@@ -78,63 +78,98 @@ ROOT=/home/c3-0/datasets/Animals_ReID/
 CONFIG=configs/ltcc_eva02_l_cloth.yml
 
 DATASET="iPanda-50"
-# DATASET=Amur-Tigers
-# DATASET=GZCD
+DATASET=Amur-Tigers
+DATASET=GZCD
 DATASET=SealID_full
-# DATASET=Shark-Whale
+DATASET=Shark-Whale
+SEED=1244
+# items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
+items=("Pigeons")
 
-# ########## Train Vanilla (no color no cloth)
-# SEED=1244
-# CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-#     train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-#     OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED >> ucf_output/"$DATASET"_img_nocloth-$SEED.txt    
-    
-  
-# ########## EVAL
-# WT=Dump/$DATASET"_ONLY_IMG"/eva02_l_cloth_best.pth
-# CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-#     train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-#     DATA.TEST_BATCH 10 \
-#     TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/"$DATASET"_img_nocloth-$SEED.txt    
+MODEL=dinov3_l_cloth
+NAME=Dv3_Image
+
+# MODEL=dinov3_h_cloth
+# NAME=DH-v3_Image
+
+# MODEL=dinov3_s_cloth
+# NAME=Dv3-S-Image
+
+# MODEL=dinov3_b_cloth
+# NAME=Dv3-B-Image
+
+# MODEL=dinov2_l_cloth
+# NAME=Dv2_Image
+
+# MODEL=dinov2_b_cloth
+# NAME=Dv2-B-Image
+
+# MODEL=dinov2_s_cloth
+# NAME_TAG=Dv2-S-Image
 
 
 # ########## Train Vanilla Dinov3
-SEED=1244
-MODEL=dinov3_h_cloth
-NAME="$DATASET"_DH-v3_Image
+for DATASET in "${items[@]}"; do
+    echo "$DATASET"
+    NAME="$DATASET"_$NAME_TAG
+
+    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+        train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+        MODEL.NAME $MODEL \
+        OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
+
+    echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
+    ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
+    WT=Dump/$NAME/"$MODEL"_best.pth
+    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+        train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+        MODEL.NAME $MODEL DATA.TEST_BATCH 10 \
+        TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
+done
+
+
+# ########## Train EVA-L
+for DATASET in "${items[@]}"; do
+    echo "$DATASET"
+    NAME="$DATASET"_ONLY_IMG
+    
+    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+        train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+        OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
+
+    echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
+    ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
+    WT=Dump/$NAME/eva02_l_cloth_best.pth
+    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+        train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+        DATA.TEST_BATCH 10 \
+        TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
+done
+
+
+
+
+
+
+
+
+
+
 
 # MODEL=dinov3_l_cloth
-# NAME="$DATASET"_Dv3_Image
-
-CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-    train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-    MODEL.NAME $MODEL \
-    OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
-
-
-echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
-########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
-WT=Dump/$NAME/"$MODEL"_best.pth
-CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-    train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-    MODEL.NAME $MODEL DATA.TEST_BATCH 10 \
-    TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
-
-
-# # ########## Train Vanilla Dinov2 (reg4)
-# SEED=1244
-# MODEL=dinov2_l_cloth
-# NAME="$DATASET"_Dv2_Image
+# NAME="$DATASET"_Dv3-LoRA_Image
 # CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
 #     train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-#     MODEL.NAME $MODEL \
+#     MODEL.NAME $MODEL MODEL.LORA True \
 #     OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
-    
+
+
+# echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
 # ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
 # WT=Dump/$NAME/"$MODEL"_best.pth
 # CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
 #     train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-#     MODEL.NAME $MODEL DATA.TEST_BATCH 10 \
+#     MODEL.NAME $MODEL MODEL.LORA True DATA.TEST_BATCH 10 \
 #     TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
 
 
@@ -144,9 +179,18 @@ rsync -a ucf_output/* ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
 
 
 
+
+
 # cd ~/Animal-ReID/ICCV-CSCI-Person-ReID/
 # sbatch Script/train.sh
 
 
+# rsync -r /data/priyank/synthetic/Animals/Pigeons ucf0:/home/c3-0/datasets/Animals_ReID/
+# rsync -r ~/Animal-ReID/Datasets/Pigeons ucf0:~/Animal-ReID/Datasets/
+# rsync -r ~/Animal-ReID/Datasets/Petface_dog ucf0:~/Animal-ReID/Datasets/
+# rsync -r /data/priyank/synthetic/Animals/Petface ucf0:/home/c3-0/datasets/Animals_ReID/
+# cp -r /data/priyank/synthetic/Animals/Petface/images/dog/000003 ./
 
 
+
+# https://github.com/LucyKuncheva/Animal-Identification-from-Video

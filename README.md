@@ -13,3 +13,7 @@
 - Verify training code 
 
 - Verify Entrie pipeline for training and testing 
+
+- Verify pigeon data 
+
+- Verify Pets 

@@ -131,6 +131,12 @@ class Shark_Whale(BASE):
         super().__init__(img_folder=self.dataset)
                      
         
+class Pigeons(BASE):
+    def __init__(self, root='data',  **kwargs):
+        self.root = root
+        self.dataset = 'Pigeons'
+        super().__init__(img_folder=self.dataset)
+                     
         
             
         

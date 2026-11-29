@@ -485,8 +485,15 @@ if OTHER:
         # https://huggingface.co/datasets/imageomics/GZCD/blob/main/README.md
         # 23 cateogries, 630 (valid) "individual_id / UUID"
         ('GZCD',            'GZCD',            gzcd_expected, 5937, 630),
-    ]
 
+        # https://github.com/LucyKuncheva/Animal-Identification-from-Video (crops from Pigeons/prepare_pigeons.py)
+        # 61  - 3 (3 ids missing)
+        ('Pigeons',         'Pigeons',         under('images/'), 12671, 58),
+
+        # https://github.com/cvl-ut/PetFace (dog only; every image, 70/30 identity-disjoint like the rest)
+        ('Petface_dog',     'Petface',         under('images/dog/'), 275068, 71613),
+    ]
+    
     for dataset, folder, expected_fn, expected_count, expected_class in OTHER_DATASETS:
         tr = pd.read_csv(f'Datasets/{dataset}/train.csv')
         te = pd.read_csv(f'Datasets/{dataset}/test.csv')
@@ -515,7 +522,9 @@ if OTHER:
 
         # what is on disk but left out on purpose, by folder
         left = pd.Series([os.path.dirname(p) for p in disk - covered], dtype=str).value_counts()
-        left_txt = ", ".join(f"{d}: {n}" for d, n in left.items()) or "none"
+        left_txt = ", ".join(f"{d}: {n}" for d, n in left.head(10).items()) or "none"
+        if len(left) > 10:  # PetFace leaves out ~25k verification-only dog folders
+            left_txt += f", ... (+{len(left) - 10} more folders, {left.sum()} images in total)"
         frac = len(tr) / len(both)
         print(f"[ok] {dataset}: {len(both)} rows, {len(covered)}/{len(disk)} images on disk, "
               f"{both.id.nunique()} ids, train fraction {frac:.3f}; left out: {left_txt}")
