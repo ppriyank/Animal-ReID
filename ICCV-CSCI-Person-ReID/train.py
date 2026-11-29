@@ -187,6 +187,8 @@ def add_additional_attributes(cfg, args):
         if "ltcc" in cfg.DATA.DATASET:
             kwargs['threshold_drop'] = 5    
 
+    if cfg.ANIMAL_MODE:
+        kwargs['threshold_drop'] = 15    
     return TRAIN_FN, kwargs
 
 

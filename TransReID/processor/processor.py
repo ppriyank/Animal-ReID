@@ -17,6 +17,7 @@ _spec = _ilu.spec_from_file_location('animal_metrics', _animal_metrics_path)
 _animal_metrics = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(_animal_metrics)
 R1_mAP_Aniamls_eval = _animal_metrics.R1_mAP_Aniamls_eval
+build_animal_evaluator = _animal_metrics.build_animal_evaluator  # chunked/memory-safe for Dog
 
 
 def do_train(cfg,
@@ -50,6 +51,7 @@ def do_train(cfg,
 
     evaluator = R1_mAP_eval(num_query, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM)
     scaler = amp.GradScaler()
+    prev_best = 0 
     # train
     for epoch in range(1, epochs + 1):
         start_time = time.time()
@@ -101,18 +103,28 @@ def do_train(cfg,
             logger.info("Epoch {} done. Time per batch: {:.3f}[s] Speed: {:.1f}[samples/s]"
                     .format(epoch, time_per_batch, train_loader.batch_size / time_per_batch))
 
-        if epoch % checkpoint_period == 0:
-            if cfg.MODEL.DIST_TRAIN:
-                if dist.get_rank() == 0:
-                    torch.save(model.state_dict(),
-                               os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
-            else:
-                torch.save(model.state_dict(),
-                           os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
+        # if epoch % checkpoint_period == 0:
+        #     if cfg.MODEL.DIST_TRAIN:
+        #         if dist.get_rank() == 0:
+        #             torch.save(model.state_dict(),
+        #                        os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
+        #     else:
+        #         torch.save(model.state_dict(),
+        #                    os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
 
         if epoch % eval_period == 0:
             if cfg.ANIMAL_MODE:
                 cmc, mAP= evluation(cfg, model, val_loader, num_query, device, output = logger.info, epoch=epoch)
+                if mAP > prev_best:
+                    if cfg.MODEL.DIST_TRAIN:
+                        if dist.get_rank() == 0:
+                            torch.save(model.state_dict(),
+                                    os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format('best')))
+                    else:
+                        torch.save(model.state_dict(),
+                                os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format('best')))
+
+
             elif cfg.MODEL.DIST_TRAIN:
                 if dist.get_rank() == 0:
                     model.eval()
@@ -149,7 +161,7 @@ def do_train(cfg,
 
 def evluation(cfg, model, val_loader, num_query, device, output = None, epoch=-1):
     # output = print
-    evaluator = R1_mAP_Aniamls_eval(max_rank=50, feat_norm=True, length = num_query)
+    evaluator = build_animal_evaluator(cfg.DATASETS.NAMES, max_rank=50, feat_norm=True, length = num_query)
     evaluator.reset()
     model.eval()
     for n_iter, (img, vid, camid, camids, target_view, _) in enumerate(val_loader):
@@ -162,13 +174,13 @@ def evluation(cfg, model, val_loader, num_query, device, output = None, epoch=-1
     
     cmc, mAP, mINP, distmat, pids, _, qf, _ = evaluator.compute()
     if dist.get_rank() == 0:
-        output(f"Results : {cfg.DATA.DATASET:20} ---------------------------------------------------")
+        output(f"Results : {cfg.DATASETS.NAMES:20} ---------------------------------------------------")
         output(f"top1:{cmc[0]:.1%}\t|\ttop5:{cmc[4]:.1%}\t|\ttop10:{cmc[9]:.1%}\t|\ttop20:{cmc[19]:.1%}")
         output(f"mAP:{mAP:.1%}")
         output(f"mINP: {mINP:.1%}")
         output("------------------------------------------------------------------------------------")
     
-    logger.info("Validation Results - Epoch: {}".format(epoch))
+    output("Validation Results - Epoch: {}".format(epoch))
     rank1 = cmc[0]
     torch.cuda.empty_cache()
     return rank1, mAP

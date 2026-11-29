@@ -200,8 +200,9 @@ class R1_mAP_Aniamls_eval():
             distmat = re_ranking(qf, gf, k1=50, k2=15, lambda_value=0.3)
 
         else:
-            print('=> Computing DistMat with euclidean_distance')
             distmat = euclidean_distance(qf, gf)
+            print('=> Computed DistMat with euclidean_distance', distmat.shape)
+            
         cmc, mAP, mINP = eval_func(distmat, q_pids, g_pids, q_camids, g_camids,
                                    max_rank=self.max_rank, exclude_self=self.leave_one_out)
 
@@ -210,3 +211,149 @@ class R1_mAP_Aniamls_eval():
         self.reset()
         return cmc, mAP, mINP, distmat, pids, camids, qf, gf
 
+
+
+
+
+# ------------------------------------------------------------------------------------------
+# Memory-safe leave-one-out evaluation for very large test sets (Petface "Dog": ~82k images).
+#
+# R1_mAP_Aniamls_eval builds the full N x N distmat on the CPU (82673^2 float32 = 27 GB) and
+# then np.argsort's it (int64 = 55 GB). That happens on every rank, so the job gets OOM-killed.
+# This version handles `chunk_size` queries at a time on the GPU. It keeps only the running sums
+# of CMC/AP/INP and never builds the full distmat. Queries are split across DDP ranks and the
+# sums are all-reduced, so every rank gets the same result.
+# The metric definitions are the same as eval_func(), so the numbers are directly comparable.
+# ------------------------------------------------------------------------------------------
+
+@torch.no_grad()
+def eval_func_chunked(qf, gf, q_pids, g_pids, q_camids, g_camids, max_rank=50, exclude_self=False,
+                      q_index=None, chunk_size=512, device=None):
+    """Returns UNNORMALISED sums: (cmc_sum[max_rank], AP_sum, INP_sum, num_valid_q).
+
+    q_index: column of each query inside the gallery (needed for exclude_self when qf is a
+             slice of gf, e.g. one rank's share of the queries).
+    """
+    device = device or (torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu'))
+    gf = gf.to(device, torch.float32)
+    g_pids = torch.as_tensor(g_pids, device=device)
+    g_camids = torch.as_tensor(g_camids, device=device)
+    q_pids = torch.as_tensor(q_pids, device=device)
+    q_camids = torch.as_tensor(q_camids, device=device)
+    num_q, num_g = qf.shape[0], gf.shape[0]
+    if exclude_self:
+        q_index = torch.arange(num_q, device=device) if q_index is None else torch.as_tensor(q_index, device=device)
+    eff_g = num_g - 1 if exclude_self else num_g
+    if eff_g < max_rank:
+        max_rank = eff_g
+        print("Note: number of gallery samples is quite small, got {}".format(eff_g))
+
+    ranks = torch.arange(1, num_g + 1, device=device, dtype=torch.float32)  # 1-based positions
+    cmc_sum = torch.zeros(max_rank, dtype=torch.float64, device=device)
+    ap_sum = torch.zeros((), dtype=torch.float64, device=device)
+    inp_sum = torch.zeros((), dtype=torch.float64, device=device)
+    n_valid = torch.zeros((), dtype=torch.float64, device=device)
+
+    for s in range(0, num_q, chunk_size):
+        e = min(s + chunk_size, num_q)
+        B = e - s
+        d = torch.cdist(qf[s:e].to(device, torch.float32), gf)                  # (B, G)
+        same_pid = q_pids[s:e, None] == g_pids[None, :]
+        # removed from the ranking: same pid & same cam (market1501 rule), plus self
+        invalid = same_pid & (q_camids[s:e, None] == g_camids[None, :])
+        if exclude_self:
+            invalid[torch.arange(B, device=device), q_index[s:e]] = True
+        # removed items go to the end. Kept items keep their relative order, so their ranks
+        # are 1..K, the same as compacting with matches[keep] in eval_func.
+        d.masked_fill_(invalid, float('inf'))
+        order = d.argsort(dim=1)
+        del d
+        raw = torch.gather(same_pid & ~invalid, 1, order)                         # (B, G) bool
+        del order, same_pid, invalid
+
+        num_rel = raw.sum(1)
+        valid = num_rel > 0          # query identity has no other image in the gallery -> skipped
+        if not bool(valid.any()):
+            continue
+        raw = raw[valid].float()
+        num_rel = num_rel[valid].float()
+        cum = raw.cumsum(1)
+
+        cmc_sum += (cum[:, :max_rank] > 0).sum(0).double()
+        ap_sum += ((cum / ranks) * raw).sum(1).div(num_rel).sum().double()
+        last_pos = (raw * ranks).amax(1)                                          # 1-based
+        inp_sum += (num_rel / last_pos).sum().double()
+        n_valid += valid.sum().double()
+        del raw, cum
+
+    return cmc_sum, ap_sum, inp_sum, n_valid
+
+
+class R1_mAP_Animals_eval_chunked(R1_mAP_Aniamls_eval):
+    """Drop-in replacement for R1_mAP_Aniamls_eval for huge test sets (Dog).
+    compute() returns the same 8-tuple, but distmat is None because it is never built."""
+    def __init__(self, *args, chunk_size=512, **kwargs):
+        super(R1_mAP_Animals_eval_chunked, self).__init__(*args, **kwargs)
+        assert not self.reranking, "Re-ranking needs the full distmat; not supported in chunked eval"
+        self.chunk_size = chunk_size
+
+    def compute(self):
+        import torch.distributed as dist
+        feats = torch.cat(self.feats, dim=0)
+        pids = torch.cat(self.pids, dim=0)
+        camids = torch.cat(self.camids, dim=0)
+        feats, pids, camids = _gather_all([feats, pids, camids], self.length)
+        feats = feats.float()
+        if self.feat_norm:
+            print("The test feature is normalized")
+            feats = torch.nn.functional.normalize(feats, dim=1, p=2)
+
+        distributed = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+        rank, world = (dist.get_rank(), dist.get_world_size()) if distributed else (0, 1)
+        device = torch.device('cuda', torch.cuda.current_device()) if torch.cuda.is_available() else torch.device('cpu')
+
+        if self.leave_one_out:
+            print('=> [chunked] Leave-one-out evaluation over {} test features'.format(feats.shape[0]))
+            gf, g_pids, g_camids = feats, pids, camids
+            all_q = torch.arange(feats.shape[0])
+        else:
+            gf, g_pids, g_camids = feats[self.num_query:], pids[self.num_query:], camids[self.num_query:]
+            all_q = torch.arange(self.num_query)
+
+        # this rank's share of the queries
+        my_q = torch.tensor_split(all_q, world)[rank]
+        q_src = feats if self.leave_one_out else feats[:self.num_query]
+        q_pid_src = pids if self.leave_one_out else pids[:self.num_query]
+        q_cam_src = camids if self.leave_one_out else camids[:self.num_query]
+
+        cmc_sum, ap_sum, inp_sum, n_valid = eval_func_chunked(
+            q_src[my_q], gf, q_pid_src[my_q], g_pids, q_cam_src[my_q], g_camids,
+            max_rank=self.max_rank, exclude_self=self.leave_one_out,
+            q_index=my_q if self.leave_one_out else None,
+            chunk_size=self.chunk_size, device=device)
+
+        stats = torch.cat([cmc_sum, ap_sum.view(1), inp_sum.view(1), n_valid.view(1)])
+        if distributed:
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+        stats = stats.cpu().numpy()
+        cmc_sum, ap_sum, inp_sum, n_valid = stats[:-3], stats[-3], stats[-2], stats[-1]
+        assert n_valid > 0, "Error: all query identities do not appear in gallery"
+        print('=> [chunked] Evaluated {} valid queries'.format(int(n_valid)))
+
+        cmc = (cmc_sum / n_valid).astype(np.float32)
+        mAP = float(ap_sum / n_valid)
+        mINP = float(inp_sum / n_valid)
+        self.mINP = mINP
+        torch.cuda.empty_cache()
+        self.reset()
+        return cmc, mAP, mINP, None, pids.numpy(), camids.numpy(), q_src, gf
+
+
+# datasets whose test set is too large for the dense N x N evaluator
+LARGE_ANIMAL_DATASETS = {'Dog'}
+
+def build_animal_evaluator(dataset_name, **kwargs):
+    if dataset_name in LARGE_ANIMAL_DATASETS:
+        print('=> Using memory-safe chunked evaluator for {}'.format(dataset_name))
+        return R1_mAP_Animals_eval_chunked(**kwargs)
+    return R1_mAP_Aniamls_eval(**kwargs)

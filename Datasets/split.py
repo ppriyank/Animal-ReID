@@ -438,7 +438,7 @@ def split_two(records, frac, seed, by_image, name, key=None):
 
 
 # datasets whose train split is further divided 9:1 into train / val (val.csv), same split rule as test
-VAL_DATASETS = {"Petface_dog", "iPanda-50", "Amur Tigers", "SealID_full", "GZCD"}
+VAL_DATASETS = {"Petface_dog", "iPanda-50", "Amur Tigers", "SealID_full", "GZCD", "whaleshark.coco", "Pigeons"}   
 VAL_TRAIN_FRAC = 0.9
 
 # datasets with byte-identical files under different names: those files are linked (see content_keys)
@@ -601,5 +601,5 @@ if __name__ == "__main__":
 # cd ~/Animal_ReID/
 # python Datasets/split.py --out Datasets/ 
 # python Datasets/split.py --out Datasets/ --only CUB-200-2011 DogFLW   # just these two
-# python Datasets/split.py --out Datasets/ --only GZCD
+
 

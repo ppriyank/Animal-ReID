@@ -12,6 +12,7 @@ _spec = _ilu.spec_from_file_location('animal_metrics', _animal_metrics_path)
 _animal_metrics = _ilu.module_from_spec(_spec)
 _spec.loader.exec_module(_animal_metrics)
 R1_mAP_Aniamls_eval = _animal_metrics.R1_mAP_Aniamls_eval
+build_animal_evaluator = _animal_metrics.build_animal_evaluator  # chunked/memory-safe for Dog
 
 from torch.cuda import amp
 import torch.distributed as dist
@@ -247,7 +248,7 @@ def evaluator_gen(cfg, dataset):
         evaluator = R1_mAP_eval_LaST(num_query=dataset.num_query_imgs, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM, q_length = len(dataset.query) , g_length = len(dataset.gallery))
         evaluator.reset()
     elif cfg.ANIMAL_MODE:
-        evaluator = R1_mAP_Aniamls_eval(max_rank=50, feat_norm=cfg.TEST.FEAT_NORM == 'yes', length = len(dataset.test))
+        evaluator = build_animal_evaluator(cfg.DATA.DATASET, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM == 'yes', length = len(dataset.test))
         evaluator.reset()
     else:
         evaluator = R1_mAP_eval(dataset.num_query_imgs, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM, length = len(dataset.query) + len(dataset.gallery))

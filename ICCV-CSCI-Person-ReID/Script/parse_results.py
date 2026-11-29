@@ -24,6 +24,7 @@ DATASETS = ["iPanda-50", "Amur-Tigers", "GZCD", "SealID_full", "Shark-Whale", "P
 # filename prefixes that map onto a canonical dataset name
 DATASET_ALIASES = {"SealID": "SealID_full"}
 METRICS = ["top1", "top5", "mAP", "mINP"]
+METRICS = ["top1", "mAP", "mINP"]
 
 RE_TOP = re.compile(r"top1:\s*([\d.]+)%.*?top5:\s*([\d.]+)%")
 RE_MAP = re.compile(r"mAP:\s*([\d.]+)%")
@@ -102,6 +103,9 @@ def main():
                     help="write markdown (optional path, default: <log_dir>/../results_table.md)")
     ap.add_argument("--no_sota", action="store_true", help="hide the SOTA reference row")
     ap.add_argument("--tag", action="store_true", help="show B/* source tags next to mINP")
+    ap.add_argument("--col_width", type=int, default=0,
+                    help="minimum width of each metric column in the terminal table "
+                         "(default 0 = as narrow as the contents allow)")
     args = ap.parse_args()
     args.no_tag = not args.tag
     default_base = os.path.join(os.path.dirname(os.path.abspath(args.log_dir)), "results_table")
@@ -189,6 +193,7 @@ def main():
         # metric column widths: just wide enough for the name and the widest value
         mw = [max([len(m)] + [len(f"{res[m]:.1f}") for res, _ in table.values() if m in res]) for m in METRICS]
         mw[-1] += tag_w
+        mw = [max(w, args.col_width) for w in mw]  # widen to --col_width if requested
         mod_w = max(len("Model"), *(len(m) for m in models))
         sep = "│"                                 # between metrics (no padding, keeps table narrow)
         grp_w = sum(mw) + len(sep) * (len(METRICS) - 1)  # width of one dataset group
@@ -292,4 +297,29 @@ if __name__ == "__main__":
 
 
 # cd ~/Animal-ReID/ICCV-CSCI-Person-ReID/
-# python Script/parse_results.py --log_dir=ucf_output/Done/
+# python Script/parse_results.py --log_dir=ucf_output/Done/ --col_width=6
+
+
+
+# dataset=Amur Tigers  train_ids=68  val_ids=7  test_ids=32  train_imgs=1307  val_imgs=107  test_imgs=473  missing_files=0
+#   Animal_Pose: 27 of 4605 files share their bytes with another file; kept on one side
+# dataset=Animal_Pose  train_ids=3223  test_ids=1382  train_imgs=4205  test_imgs=1869  missing_files=0
+#     species=cat  train_ids=926  test_ids=398  train_imgs=1024  test_imgs=441  train_frac=0.699
+#     species=cow  train_ids=375  test_ids=159  train_imgs=585  test_imgs=254  train_frac=0.702
+#     species=dog  train_ids=1069  test_ids=460  train_imgs=1243  test_imgs=526  train_frac=0.699
+#     species=horse  train_ids=506  test_ids=216  train_imgs=658  test_imgs=301  train_frac=0.701
+#     species=sheep  train_ids=388  test_ids=166  train_imgs=695  test_imgs=347  train_frac=0.7
+#   AnimalWeb: 5956 of 22451 files share their bytes with another file; kept on one side
+# dataset=AnimalWeb  train_ids=15717  test_ids=6734  train_imgs=15717  test_imgs=6734  missing_files=0
+#     350 species, train_frac 0.5 (kingpenguin) to 1.0 (beatingmongoose), target 0.7; full table in Datasets/AnimalWeb/species.csv
+#   CUB-200-2011: 2 of 11788 files share their bytes with another file; kept on one side
+# dataset=CUB-200-2011  train_ids=200  test_ids=200  train_imgs=8252  test_imgs=3536  missing_files=0
+#   DogFLW: 12 of 4335 files share their bytes with another file; kept on one side
+# dataset=DogFLW  train_ids=120  test_ids=120  train_imgs=3034  test_imgs=1301  missing_files=0
+# dataset=GZCD  train_ids=400  val_ids=41  test_ids=189  train_imgs=4288  val_imgs=335  test_imgs=1314  missing_files=0
+# dataset=iPanda-50  train_ids=32  val_ids=3  test_ids=15  train_imgs=3957  val_imgs=360  test_imgs=2557  missing_files=0
+# dataset=Pigeons  train_ids=37  val_ids=4  test_ids=17  train_imgs=7872  val_imgs=1128  test_imgs=3671  missing_files=0
+#   Petface_dog: 9480 of 275068 files share their bytes with another file; kept on one side
+# dataset=Petface_dog  train_ids=45116  val_ids=5013  test_ids=21484  train_imgs=173207  val_imgs=19329  test_imgs=82532  missing_files=0
+# dataset=SealID_full  train_ids=36  val_ids=4  test_ids=17  train_imgs=1236  val_imgs=254  test_imgs=590  missing_files=0
+# dataset=whaleshark.coco  train_ids=342  val_ids=38  test_ids=163  train_imgs=5209  val_imgs=564  test_imgs=1920  missing_files=0

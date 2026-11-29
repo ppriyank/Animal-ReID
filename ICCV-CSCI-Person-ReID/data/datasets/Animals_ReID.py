@@ -122,23 +122,23 @@ class SealID_full(BASE):
 
 
 class GZCD(BASE):
-    def __init__(self, root='data',  **kwargs):
+    def __init__(self, root='data', test_mode=None, **kwargs):
         self.root = root
         self.dataset = 'GZCD'
-        super().__init__(img_folder=self.dataset, retain_box=True, test_mode=True)
+        super().__init__(img_folder=self.dataset, retain_box=True, test_mode=test_mode)
                                 
 class Shark_Whale(BASE):
-    def __init__(self, root='data',  **kwargs):
+    def __init__(self, root='data', test_mode=None, **kwargs):
         self.root = root
         self.dataset = 'whaleshark.coco'
-        super().__init__(img_folder=self.dataset, test_mode=True)
+        super().__init__(img_folder=self.dataset, test_mode=test_mode)
                      
         
 class Pigeons(BASE):
-    def __init__(self, root='data',  **kwargs):
+    def __init__(self, root='data', test_mode=None, **kwargs):
         self.root = root
         self.dataset = 'Pigeons'
-        super().__init__(img_folder=self.dataset, test_mode=True)
+        super().__init__(img_folder=self.dataset, test_mode=test_mode)
                      
 class Petface_Dog(BASE):
     def __init__(self, root='data', test_mode=None, **kwargs):

@@ -191,3 +191,4 @@ _C.OUTPUT_DIR = ""
 
 _C.INPUT.TIGHT_CROP = None
 _C.ANIMAL_MODE = None 
+_C.TEST_MODE = None 
