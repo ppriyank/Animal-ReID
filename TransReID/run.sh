@@ -8,6 +8,7 @@ cd ~/Animal-ReID/TransReID/
 
 ROOT=/data/priyank/synthetic/Animals
 DATASET='iPanda-50'
+DATASET='GZCD'
 VIT=/home/priyank/Animal-ReID/jx_vit_base_p16_384-83fb41ba.pth
 
 
@@ -32,6 +33,7 @@ python test.py --config_file configs/VehicleID/vit_base.yml MODEL.DIST_TRAIN Fal
 
 
 items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "Dog")
+items=("GZCD" "SealID_full" "Shark-Whale" "Pigeons" "Dog")
 NAME_TAG='Tran-ViT'
 
 # ########## Train Vanilla Dinov3

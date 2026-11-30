@@ -92,6 +92,7 @@ class ImageDataset_Crop(Dataset):
     def __init__(self, dataset, transform=None):
         self.dataset = dataset
         self.transform = transform
+        self.padding = 5
         self.__getitem__(0)
         
     def __len__(self):
@@ -100,9 +101,12 @@ class ImageDataset_Crop(Dataset):
     def __getitem__(self, index):
         img_path, pid, camid, trackid, box = self.dataset[index]
         img = read_image(img_path)
-        import pdb
-        pdb.set_trace()
+        # img.save("temp.png")
 
+        x,y,w,h = box
+        img = img.crop((x - self.padding, y - self.padding, x + w + self.padding, y + h + self.padding))
+        # img.save("temp.png")
+        
         if self.transform is not None:
             img = self.transform(img)
 

@@ -14,13 +14,12 @@
 
 - Verify Entrie pipeline for training and testing 
 
-- Verify pigeon data 
-
-- Verify Pets 
+- Verify Split dataset 
 
 - Verify "verify script testing everything"
 
 - Verify evaluation metrics code 
+    - verify large dataset and chunking 
 
 
 
