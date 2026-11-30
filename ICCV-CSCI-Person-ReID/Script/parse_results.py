@@ -10,9 +10,18 @@ For every log the "final" number is chosen as:
   2. else the validation block matching the final "Best Rank-1 X, Best Map Y" line [tag: B]
   3. else the last validation block seen (run still in progress)          [tag: *]
 
+Test-mode logs written as  <DATASET>_<MODEL>-EVAL.txt  (e.g. TransReID's run.sh) are reported
+under <MODEL> with tag T and supersede the matching training log <DATASET>_<MODEL>.txt.
+Use --eval_only to ignore every log that is not an -EVAL log.
+
 Re-run any time new logs appear:
     python parse_results.py                       # reads ../ucf_output/Done
     python parse_results.py --log_dir path/to/Done --csv out.csv --md   # also dump CSV / markdown
+    python parse_results.py --log_dir ../../TransReID/ucf_output --eval_only   # TransReID test runs
+    python parse_results.py --log_dir ucf_output/Done other/Done  # several dirs, one table
+
+Existing works (baselines such as TransReID) are read from --existing_dir (default: ../TransReID/ucf_output,
+-EVAL logs only). They are listed under SOTA, above the separator, and are not ranked.
 """
 import argparse
 import csv
@@ -31,6 +40,7 @@ RE_MAP = re.compile(r"mAP:\s*([\d.]+)%")
 RE_MINP = re.compile(r"mINP:\s*([\d.]+)%")
 RE_BEST = re.compile(r"Best Rank-1\s*([\d.]+)%,\s*Best Map\s*([\d.]+)%")
 RE_EVAL = re.compile(r"==> EVAL: Rank-1")
+EVAL_SUFFIX = "-EVAL"  # <DATASET>_<MODEL>-EVAL.txt = test-mode run of <MODEL>
 
 # Published SOTA per dataset, values in SOTA_METRICS order. Shown as the first row, not ranked.
 SOTA_METRICS = ["mAP", "top1", "mINP"]
@@ -56,7 +66,7 @@ def split_name(fname):
     return None, None
 
 
-def parse_log(path):
+def parse_log(path, test_mode=False):
     blocks, cur = [], None
     eval_block, best = None, None
     with open(path, errors="ignore") as f:
@@ -84,6 +94,8 @@ def parse_log(path):
 
     if eval_block:
         return eval_block, "T"
+    if test_mode:  # an -EVAL log only evaluates once, on the test set
+        return (blocks[-1], "T") if blocks else (None, None)
     if best:
         for b in reversed(blocks):
             if b["top1"] == best[0] and b["mAP"] == best[1]:
@@ -96,7 +108,15 @@ def parse_log(path):
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
-    ap.add_argument("--log_dir", nargs="?", default=os.path.join(here, "..", "ucf_output", "Done"))
+    ap.add_argument("--log_dir", nargs="+", default=[os.path.join(here, "..", "ucf_output", "Done")],
+                    help="one or more log folders, searched recursively")
+    ap.add_argument("--eval_only", action="store_true",
+                    help=f"only use test-mode logs named <DATASET>_<MODEL>{EVAL_SUFFIX}.txt")
+    ap.add_argument("--existing_dir", nargs="*",
+                    default=[os.path.join(here, "..", "..", "TransReID", "ucf_output")],
+                    help=f"log folders of existing works, shown under SOTA and not ranked; only "
+                         f"{EVAL_SUFFIX} logs are used (default: ../TransReID/ucf_output; "
+                         f"pass the flag with no folder to disable)")
     ap.add_argument("--csv", nargs="?", const="", default=None,
                     help="write CSV (optional path, default: <log_dir>/../results_table.csv)")
     ap.add_argument("--md", nargs="?", const="", default=None,
@@ -108,56 +128,79 @@ def main():
                          "(default 0 = as narrow as the contents allow)")
     args = ap.parse_args()
     args.no_tag = not args.tag
-    default_base = os.path.join(os.path.dirname(os.path.abspath(args.log_dir)), "results_table")
+    default_base = os.path.join(os.path.dirname(os.path.abspath(args.log_dir[0])), "results_table")
     csv_path = (args.csv or default_base + ".csv") if args.csv is not None else None
     md_path = (args.md or default_base + ".md") if args.md is not None else None
 
     # ---- collect logs recursively, grouped by subfolder ----
-    log_dir = os.path.abspath(args.log_dir)
-    entries, skipped = [], []  # (subfolder, model, dataset, path)
-    for root, dirs, files in os.walk(log_dir):
-        dirs.sort()
-        sub = os.path.relpath(root, log_dir)
-        sub = "" if sub == "." else sub
-        for fname in sorted(files):
-            if not fname.endswith(".txt"):
+    skipped = []
+
+    def collect(log_dirs, eval_only):
+        """Return [(subfolder, model, dataset, path, is_eval)] for all logs under log_dirs."""
+        entries = []
+        for log_dir in map(os.path.abspath, log_dirs):
+            if not os.path.isdir(log_dir):
+                print(f"Warning: {log_dir} not found, skipped", file=sys.stderr)
                 continue
-            rel = os.path.join(sub, fname)
-            ds, model = split_name(fname)
-            if ds is None:
-                skipped.append(rel)
+            for root, dirs, files in os.walk(log_dir):
+                dirs.sort()
+                sub = os.path.relpath(root, log_dir)
+                sub = "" if sub == "." else sub
+                found = []
+                for fname in sorted(files):
+                    if not fname.endswith(".txt"):
+                        continue
+                    ds, model = split_name(fname)
+                    if ds is None:
+                        skipped.append(os.path.join(sub, fname))
+                        continue
+                    is_eval = model.endswith(EVAL_SUFFIX)
+                    if is_eval:
+                        model = model[:-len(EVAL_SUFFIX)]
+                    found.append((sub, model, ds, os.path.join(root, fname), is_eval))
+                evals = {(e[1], e[2]) for e in found if e[4]}
+                # an -EVAL log replaces the training log of the same model/dataset
+                entries += [e for e in found if e[4] or (not eval_only and (e[1], e[2]) not in evals)]
+        return entries
+
+    def add_rows(entries, table, models):
+        sub_models = {}
+        for sub, model, *_ in entries:
+            sub_models.setdefault(sub, set()).add(model)
+
+        def label(sub, model):
+            if not sub:
+                return model
+            return sub if len(sub_models[sub]) == 1 else f"{sub}/{model}"
+
+        for sub, model, ds, path, is_eval in entries:
+            res, tag = parse_log(path, test_mode=is_eval)
+            if res is None:
+                skipped.append(os.path.join(sub, os.path.basename(path)))
                 continue
-            entries.append((sub, model, ds, os.path.join(root, fname)))
+            name = label(sub, model)
+            if (name, ds) in table:
+                print(f"Warning: duplicate result for {name} / {ds}, keeping {path}",
+                      file=sys.stderr)
+            if name not in models:
+                models.append(name)
+            table[(name, ds)] = (res, tag)
 
-    sub_models = {}
-    for sub, model, _, _ in entries:
-        sub_models.setdefault(sub, set()).add(model)
-
-    def label(sub, model):
-        if not sub:
-            return model
-        return sub if len(sub_models[sub]) == 1 else f"{sub}/{model}"
-
-    table, models = {}, []
-    for sub, model, ds, path in entries:
-        res, tag = parse_log(path)
-        if res is None:
-            skipped.append(os.path.relpath(path, log_dir))
-            continue
-        name = label(sub, model)
-        if (name, ds) in table:
-            print(f"Warning: duplicate result for {name} / {ds}, keeping {os.path.relpath(path, log_dir)}",
-                  file=sys.stderr)
-        if name not in models:
-            models.append(name)
-        table[(name, ds)] = (res, tag)
+    table, models, refs = {}, [], []
+    add_rows(collect(args.existing_dir, eval_only=True), table, refs)
+    add_rows(collect(args.log_dir, args.eval_only), table, models)
+    models = [m for m in models if m not in refs]  # a name used by an existing work stays a reference row
+    refs_set = set(refs)
 
     # ---- SOTA reference row (first row; only metrics that are reported) ----
     sota_ds = [] if args.no_sota else [d for d in DATASETS if d in SOTA]
     if sota_ds:
-        models.insert(0, SOTA_ROW)
+        refs.insert(0, SOTA_ROW)
+        refs_set.add(SOTA_ROW)
         for d in sota_ds:
             table[(SOTA_ROW, d)] = (dict(zip(SOTA_METRICS, SOTA[d])), "T")
+    last_ref = refs[-1] if refs and models else None  # separator goes after the reference rows
+    models = refs + models
 
     def val(model, d, m):
         res = table.get((model, d), (None, None))[0]
@@ -179,7 +222,7 @@ def main():
     for d in DATASETS:
         for m in METRICS:
             vals = sorted({round(val(mo, d, m), 1) for mo in models
-                           if mo != SOTA_ROW and val(mo, d, m) is not None}, reverse=True)
+                           if mo not in refs_set and val(mo, d, m) is not None}, reverse=True)
             for r, v in enumerate(vals[:2], 1):
                 rank[(d, m, v)] = r
 
@@ -212,7 +255,7 @@ def main():
             if res is None or m not in res:
                 return "-".rjust(mw[i] - tw - 2).ljust(mw[i])
             txt = f"{res[m]:.1f}"
-            r = None if model == SOTA_ROW else rank.get((d, m, round(res[m], 1)))
+            r = None if model in refs_set else rank.get((d, m, round(res[m], 1)))
             t = f" {tag}" if last and tag != "T" and not args.no_tag else ""
             plain = txt.rjust(mw[i] - tw) + t.ljust(tw)
             if color and r:
@@ -233,7 +276,7 @@ def main():
             out.append(line(model.ljust(mod_w),
                             [group([cell(model, d, i, m) for i, m in enumerate(METRICS)]).ljust(grp_w)
                              for d in DATASETS]))
-            if model == SOTA_ROW:
+            if model == last_ref:
                 out.append(rule("─", "╂"))
         legend = ("green = best, yellow = 2nd best per column (mINP: red = best, blue = 2nd)"
                   if color else "ranked per column")
@@ -262,7 +305,7 @@ def main():
                         row.append("-")
                         continue
                     txt = f"{res[m]:.1f}"
-                    if model == SOTA_ROW:
+                    if model in refs_set:
                         row.append(f"*{txt}*")
                         continue
                     r = rank.get((d, m, round(res[m], 1)))
@@ -298,6 +341,8 @@ if __name__ == "__main__":
 
 # cd ~/Animal-ReID/ICCV-CSCI-Person-ReID/
 # python Script/parse_results.py --log_dir=ucf_output/Done/ --col_width=6
+# python Script/parse_results.py --log_dir ucf_output/Done/ --existing_dir ../TransReID/ucf_output/ <other>/ucf_output/ --col_width=6
+# python Script/parse_results.py --log_dir ucf_output/Done/ --existing_dir ../TransReID/ucf_output/ --col_width=6
 
 
 

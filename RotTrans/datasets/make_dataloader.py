@@ -62,7 +62,7 @@ def make_dataloader(cfg):
     ])
     num_workers = cfg.DATALOADER.NUM_WORKERS
 
-    dataset = __factory[cfg.DATASETS.NAMES](root=cfg.DATASETS.ROOT_DIR)
+    dataset = __factory[cfg.DATASETS.NAMES](root=cfg.DATASETS.ROOT_DIR, test_mode=cfg.TEST_MODE)
 
     if cfg.DATASETS.NAMES == 'GZCD' or cfg.INPUT.TIGHT_CROP:
         IMAGE_DATASET = ImageDataset_Crop

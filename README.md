@@ -1,13 +1,18 @@
 # Animal-ReID
 
 
+Code for 
+- TransReID
+- RotTrans
+- AdaFreq
+
 
 ## ToDo
 
 - Verify Data splitting 
     Train and Test should not use repeated ID 
 
-- Parts_Viz
+- Datasets/Parts_Viz
     Verify parts visualization is correct 
 
 - Verify training code 

@@ -50,6 +50,7 @@ def do_train(cfg,
 
     evaluator = R1_mAP_eval(num_query, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM)
     scaler = amp.GradScaler()
+    prev_best = -1
     # train
     for epoch in range(1, epochs + 1):
         start_time = time.time()
@@ -69,6 +70,9 @@ def do_train(cfg,
                 score, feat = model(img, target, cam_label=target_cam, view_label=target_view)
                 loss = loss_fn(score, feat, target, target_cam)
 
+            if not torch.isfinite(loss):
+                raise RuntimeError("Non-finite loss ({}) at epoch {} iter {} (lr {:.2e}); lower SOLVER.BASE_LR"
+                                   .format(loss.item(), epoch, n_iter + 1, scheduler._get_lr(epoch)[0]))
             scaler.scale(loss).backward()
 
             scaler.step(optimizer)
@@ -101,18 +105,24 @@ def do_train(cfg,
             logger.info("Epoch {} done. Time per batch: {:.3f}[s] Speed: {:.1f}[samples/s]"
                     .format(epoch, time_per_batch, train_loader.batch_size / time_per_batch))
 
-        if epoch % checkpoint_period == 0:
-            if cfg.MODEL.DIST_TRAIN:
-                if dist.get_rank() == 0:
-                    torch.save(model.state_dict(),
-                               os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
-            else:
-                torch.save(model.state_dict(),
-                           os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
+        # if not cfg.ANIMAL_MODE and epoch % checkpoint_period == 0:
+        #     if cfg.MODEL.DIST_TRAIN:
+        #         if dist.get_rank() == 0:
+        #             torch.save(model.state_dict(),
+        #                        os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
+        #     else:
+        #         torch.save(model.state_dict(),
+        #                    os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
 
         if epoch % eval_period == 0:
             if cfg.ANIMAL_MODE == True:
                 rank1, mAP = evluation(cfg, model, val_loader, num_query, device, output = logger.info, epoch=epoch)
+                if mAP > prev_best:
+                    prev_best = mAP
+                    if not dist.is_initialized() or dist.get_rank() == 0:
+                        torch.save(model.state_dict(),
+                                   os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format('best')))
+                        logger.info("Saved best model (mAP {:.1%}) at epoch {}".format(mAP, epoch))
 
             elif cfg.MODEL.DIST_TRAIN:
                 if dist.get_rank() == 0:
@@ -164,7 +174,7 @@ def evluation(cfg, model, val_loader, num_query, device, output = None, epoch=-1
             evaluator.update((feat, vid, camid))
     
     cmc, mAP, mINP, distmat, pids, _, qf, _ = evaluator.compute()
-    if dist.get_rank() == 0:
+    if not dist.is_initialized() or dist.get_rank() == 0:
         output(f"Results : {cfg.DATASETS.NAMES:20} ---------------------------------------------------")
         output(f"top1:{cmc[0]:.1%}\t|\ttop5:{cmc[4]:.1%}\t|\ttop10:{cmc[9]:.1%}\t|\ttop20:{cmc[19]:.1%}")
         output(f"mAP:{mAP:.1%}")

@@ -6,11 +6,8 @@ from config import cfg
 import argparse
 from datasets import make_dataloader
 from model import make_model
-from processor import do_inference
+from processor import do_inference, evluation
 from utils.logger import setup_logger
-from thop import profile
-
-from ptflops import get_model_complexity_info
 
 
 
@@ -60,13 +57,19 @@ if __name__ == "__main__":
     # print("params:", params)
     # print("Number of parameter: %.2fM" % (params / 1e6))
 
-    macs, params = get_model_complexity_info(model, (3, 256, 256), as_strings=True,
-                                             print_per_layer_stat=True, verbose=True)
-    print('{:<30}  {:<8}'.format('Computational complexity: ', macs))
-    print('{:<30}  {:<8}'.format('Number of parameters: ', params))
+    if not cfg.ANIMAL_MODE:
+        from ptflops import get_model_complexity_info
+        macs, params = get_model_complexity_info(model, (3, *cfg.INPUT.SIZE_TEST), as_strings=True,
+                                                 print_per_layer_stat=True, verbose=True)
+        print('{:<30}  {:<8}'.format('Computational complexity: ', macs))
+        print('{:<30}  {:<8}'.format('Number of parameters: ', params))
 
 
-    if cfg.DATASETS.NAMES == 'VehicleID':
+    if cfg.ANIMAL_MODE == True:
+        local_rank = 0 
+        model = model.cuda()
+        evluation(cfg, model, val_loader, num_query, device="cuda", output = logger.info, epoch=-1)
+    elif cfg.DATASETS.NAMES == 'VehicleID':
         for trial in range(10):
             train_loader, train_loader_normal, val_loader, num_query, num_classes, camera_num, view_num = make_dataloader(cfg)
             rank_1, rank5 = do_inference(cfg,

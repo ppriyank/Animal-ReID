@@ -49,7 +49,7 @@ import sys
 from collections import Counter, defaultdict
 
 # Landmark_points / PART_GROUPS come from the Parts_Viz scripts so the splits stay in sync with them
-_PARTS_VIZ = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Parts_Viz")
+_PARTS_VIZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Parts_Viz")
 sys.path.insert(0, _PARTS_VIZ)  # the Parts_Viz scripts import their sibling utils.py
 
 

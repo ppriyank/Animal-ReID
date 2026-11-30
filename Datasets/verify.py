@@ -245,17 +245,42 @@ if ANIMAL_POSE:
     expected_cols = ['image', 'id', 'species', 'bbox'] + Groups
     cols_dict= {e : len(v[0]) for e,v in PART_GROUPS.items()}
 
-    # raw keypoints per animal, keyed by (file name, bbox as written by split.py: x,y,w,h to 2 decimals)
+    # raw keypoints per animal, keyed by (relative image path, bbox as written by split.py: x,y,w,h
+    # to 2 decimals). keypoints.json holds bare file names, which are not guaranteed unique across
+    # folders, so each is resolved to its full path the way split.animal_pose_path does it
     # an image can hold several animals; within one image the bboxes are unique
     import json
+    from collections import defaultdict
     kp_json = json.load(open(os.path.join(AW_DIR, 'keypoints.json')))
+    ap_cats = {c['id']: c['name'] for c in kp_json['categories']}
+    voc_dir, part2_dir = 'VOCtrainval_25-May-2011/JPEGImages', 'animalpose_image_part2'
+    ap_index = defaultdict(list)
+    for f in os.listdir(os.path.join(AW_DIR, voc_dir)):
+        ap_index[f].append(f"{voc_dir}/{f}")
+    for sp in os.listdir(os.path.join(AW_DIR, part2_dir)):
+        for f in os.listdir(os.path.join(AW_DIR, part2_dir, sp)):
+            ap_index[f].append(f"{part2_dir}/{sp}/{f}")
+
+    def ap_path(name, species):
+        paths = ap_index.get(name, [])
+        voc = [p for p in paths if p.startswith(voc_dir)]
+        if voc:
+            return voc[0]
+        if len(paths) == 1:
+            return paths[0]
+        same = [p for p in paths if p.split('/')[1] == species]
+        return same[0] if len(same) == 1 else None
+
     ap_ann = {}
     for a in kp_json['annotations']:
+        path = ap_path(kp_json['images'][str(a['image_id'])], ap_cats[a['category_id']])
+        if path is None:  # not on disk, or the name is ambiguous (split.py skips those too)
+            continue
         x0, y0, x1, y1 = map(float, a['bbox'])  # json bbox is x0, y0, x1, y1
-        key = (kp_json['images'][str(a['image_id'])], fmt_box([x0, y0, x1 - x0, y1 - y0]))
+        key = (path, fmt_box([x0, y0, x1 - x0, y1 - y0]))
         assert key not in ap_ann, f"Animal_Pose: two annotations share {key}"
         ap_ann[key] = a['keypoints']
-    ap_raw = lambda r: ap_ann[(os.path.basename(r.image), r.bbox)]
+    ap_raw = lambda r: ap_ann[(r.image, r.bbox)]
 
     # ---- train vs test ----
     tr = pd.read_csv('Datasets/Animal_Pose/train.csv')
@@ -278,13 +303,13 @@ if ANIMAL_POSE:
     assert set(te.species) <= set(tr.species), "Animal_Pose: species only in test"
 
     # together the splits hold every annotated animal whose image is on disk and that has at least
-    # one visible keypoint, each exactly once (keyed by file name + bbox, as in ap_ann)
-    on_disk = set(os.listdir(os.path.join(AW_DIR, 'VOCtrainval_25-May-2011', 'JPEGImages')))
-    part2 = os.path.join(AW_DIR, 'animalpose_image_part2')
-    on_disk |= {f for sp in os.listdir(part2) for f in os.listdir(os.path.join(part2, sp))}
-    expected = {k for k, kp in ap_ann.items() if k[0] in on_disk and any(p[2] > 0 for p in kp)}
+    # one visible keypoint, each exactly once (keyed by relative path + bbox, as in ap_ann; ap_ann
+    # only holds annotations whose path resolved, i.e. whose image is on disk)
+    expected = {k for k, kp in ap_ann.items() if any(p[2] > 0 for p in kp)}
     both = pd.concat([tr, te])
-    rows = [(os.path.basename(i), b) for i, b in zip(both.image, both.bbox)]
+    # the id is the image path without extension, so equal file names in two folders stay distinct
+    assert (both.id == both.image.str.rsplit('.', n=1).str[0]).all(), "Animal_Pose: id is not the image path"
+    rows = list(zip(both.image, both.bbox))
     covered = set(rows)
     assert len(rows) == len(covered), f"Animal_Pose: {len(rows) - len(covered)} animals listed twice"
     assert covered == expected, (f"Animal_Pose: splits hold {len(covered)} animals, expected {len(expected)} "
@@ -457,7 +482,6 @@ if OTHER:
     #   Amur Tigers     only train/ images listed in reid_list_train.csv (others have no tiger id)
     #   GZCD            only images with at least one annotation that has an individual_id
     #   SealID_full     full images/source_*; patches and segmented copies belong elsewhere / unused
-    #   SealID_patches  patches/source; full images and segmented copies belong elsewhere / unused
     #   iPanda-50, whaleshark.coco: everything
     def amur_expected(D, disk):
         listed = {f"train/{img}" for _, img in csv_mod.reader(open(os.path.join(D, 'reid_list_train.csv')))}

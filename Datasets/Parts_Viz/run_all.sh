@@ -7,16 +7,16 @@ done
 
 
 # conda activate pathak
-# bash Parts_Viz/run_all.sh
+# bash Datasets/Parts_Viz/run_all.sh
 
-# python3 Parts_Viz/Animal_Web.py
+# python3 Datasets/Parts_Viz/Animal_Web.py
 # 22451 annotated images
 
-# python3 Parts_Viz/Animal-Pose.py 
+# python3 Datasets/Parts_Viz/Animal-Pose.py 
 # 4608 / 4608 annotated images found on disk
 
-# python3 Parts_Viz/CUB-200-2011.py
+# python3 Datasets/Parts_Viz/CUB-200-2011.py
 # 11788 images, 15 parts
 
-# python3 Parts_Viz/DogFLW.py
+# python3 Datasets/Parts_Viz/DogFLW.py
 # 4335 annotated images
