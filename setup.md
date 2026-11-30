@@ -49,5 +49,5 @@ python -m pip install pytorch-msssim jpeg4py transformers==4.30.0 torchinfo util
 python -m pip install transformers --upgrade
 python -m pip install diffusers==0.24.0 fastreid
 python -m pip install --upgrade timm
-python -m pip install numpy==1.26
+python -m pip install numpy==1.26 bytecode
 ```

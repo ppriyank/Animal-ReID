@@ -15,6 +15,15 @@ from processor.visualizer import get_local
 get_local.activate()
 
 import numpy as np
+import importlib.util as _ilu
+
+# Animal ReID (leave-one-out) evaluator lives outside this package: <repo>/Datasets/metrics.py
+_animal_metrics_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'Datasets', 'metrics.py'))
+_spec = _ilu.spec_from_file_location('animal_metrics', _animal_metrics_path)
+_animal_metrics = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_animal_metrics)
+R1_mAP_Aniamls_eval = _animal_metrics.R1_mAP_Aniamls_eval
+build_animal_evaluator = _animal_metrics.build_animal_evaluator  # chunked/memory-safe for Dog
 
 def do_train(cfg,
              model,
@@ -47,6 +56,7 @@ def do_train(cfg,
     evaluator = R1_mAP_eval(num_query, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM)
     scaler = amp.GradScaler()
     high_freq_filter= HighFrequencyFilter()
+    prev_best = -1
 
     # train
     for epoch in range(1, epochs + 1):
@@ -79,6 +89,9 @@ def do_train(cfg,
                 loss = loss_fn(score, feat, target)
 
 
+            if not torch.isfinite(loss):
+                raise RuntimeError("Non-finite loss ({}) at epoch {} iter {} (lr {:.2e}); lower SOLVER.BASE_LR"
+                                   .format(loss.item(), epoch, n_iter + 1, scheduler._get_lr(epoch)[0]))
             scaler.scale(loss).backward()
 
             scaler.step(optimizer)
@@ -111,17 +124,25 @@ def do_train(cfg,
             logger.info("Epoch {} done. Time per batch: {:.3f}[s] Speed: {:.1f}[samples/s]"
                     .format(epoch, time_per_batch, train_loader.batch_size / time_per_batch))
 
-        if epoch % checkpoint_period == 0:
-            if cfg.MODEL.DIST_TRAIN:
-                if dist.get_rank() == 0:
-                    torch.save(model.state_dict(),
-                               os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
-            else:
-                torch.save(model.state_dict(),
-                           os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
+        # if not cfg.ANIMAL_MODE and epoch % checkpoint_period == 0:
+        #     if cfg.MODEL.DIST_TRAIN:
+        #         if dist.get_rank() == 0:
+        #             torch.save(model.state_dict(),
+        #                        os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
+        #     else:
+        #         torch.save(model.state_dict(),
+        #                    os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format(epoch)))
 
         if epoch % eval_period == 0:
-            if cfg.MODEL.DIST_TRAIN:
+            if cfg.ANIMAL_MODE:
+                rank1, mAP = evluation(cfg, model, val_loader, num_query, device, output = logger.info, epoch=epoch)
+                if mAP > prev_best:
+                    prev_best = mAP
+                    if not dist.is_initialized() or dist.get_rank() == 0:
+                        torch.save(model.state_dict(),
+                                   os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_{}.pth'.format('best')))
+                        logger.info("Saved best model (mAP {:.1%}) at epoch {}".format(mAP, epoch))
+            elif cfg.MODEL.DIST_TRAIN:
                 if dist.get_rank() == 0:
                     model.eval()
                     for n_iter, (img, vid, camid, camids, target_view, _) in enumerate(val_loader):
@@ -167,6 +188,32 @@ def do_train(cfg,
                 for r in [1, 5, 10]:
                     logger.info("CMC curve, Rank-{:<3}:{:.1%}".format(r, cmc[r - 1]))
                 torch.cuda.empty_cache()
+
+
+def evluation(cfg, model, val_loader, num_query, device, output = None, epoch=-1):
+    evaluator = build_animal_evaluator(cfg.DATASETS.NAMES, max_rank=50, feat_norm=True, length = num_query)
+    evaluator.reset()
+    model.eval()
+    for n_iter, (img, vid, camid, camids, target_view, _) in enumerate(val_loader):
+        with torch.no_grad():
+            img = img.to(device)
+            camids = camids.to(device)
+            target_view = target_view.to(device)
+            feat = model(img, cam_label=camids, view_label=target_view)
+            evaluator.update((feat, vid, camid))
+
+    cmc, mAP, mINP, distmat, pids, _, qf, _ = evaluator.compute()
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        output(f"Results : {cfg.DATASETS.NAMES:20} ---------------------------------------------------")
+        output(f"top1:{cmc[0]:.1%}\t|\ttop5:{cmc[4]:.1%}\t|\ttop10:{cmc[9]:.1%}\t|\ttop20:{cmc[19]:.1%}")
+        output(f"mAP:{mAP:.1%}")
+        output(f"mINP: {mINP:.1%}")
+        output("------------------------------------------------------------------------------------")
+
+    output("Validation Results - Epoch: {}".format(epoch))
+    rank1 = cmc[0]
+    torch.cuda.empty_cache()
+    return rank1, mAP
 
 
 def do_inference(cfg,

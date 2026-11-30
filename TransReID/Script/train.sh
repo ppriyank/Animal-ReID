@@ -1,6 +1,6 @@
 #!/bin/bash
 
-#SBATCH --job-name=T_2
+#SBATCH --job-name=T_4
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
@@ -81,15 +81,17 @@ VIT=/home/ppriyank/Animal-ReID/jx_vit_base_p16_384-83fb41ba.pth
 CONFIG=configs/VehicleID/deit_transreid.yml
 # 8 imgs/GPU (NUM_INSTANCE=4 -> 2 ids/GPU; triplet loss needs >=2 ids per GPU batch)
 BATCH=$((8 * NUM_GPU))
-# config BASE_LR (0.04) is tuned for IMS_PER_BATCH=224; linear-scale to BATCH
-LR=$(awk "BEGIN{print 0.04 * $BATCH / 224}")
-echo "BATCH=$BATCH LR=$LR"
+# config BASE_LR / SOLVER.IMS_PER_BATCH are read from $CONFIG; linear-scale LR to BATCH
+CFG_LR=$(awk '/^SOLVER:/{s=1} s && /BASE_LR:/{print $2; exit}' $CONFIG)
+CFG_BS=$(awk '/^SOLVER:/{s=1} s && /IMS_PER_BATCH:/{print $2; exit}' $CONFIG)
+LR=$(awk "BEGIN{print $CFG_LR * $BATCH / $CFG_BS}")
+echo "CONFIG=$CONFIG (LR $CFG_LR @ $CFG_BS) -> BATCH=$BATCH LR=$LR"
 
 items=("Dog")
 LOG=10000
 
-items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
-LOG=50
+# items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
+# LOG=50
 
 
 NAME_TAG='Tran-ViT'
@@ -99,7 +101,7 @@ for DATASET in "${items[@]}"; do
     NAME="$DATASET"_$NAME_TAG
 
     # Train
-    CUDA_VISIBLE_DEVICES=0 python -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+    CUDA_VISIBLE_DEVICES=$GPUS python -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
         train.py --config_file $CONFIG MODEL.DIST_TRAIN True \
         ANIMAL_MODE True DATASETS.NAMES $DATASET DATASETS.ROOT_DIR $ROOT MODEL.PRETRAIN_PATH $VIT \
         SOLVER.IMS_PER_BATCH $BATCH SOLVER.BASE_LR $LR SOLVER.EVAL_PERIOD 1 SOLVER.LOG_PERIOD $LOG \

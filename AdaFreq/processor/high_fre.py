@@ -57,23 +57,26 @@ def gaussian_filter_low_f(fshift, D):
 
     return template * fshift
 
-def bbox(size, lam):
-    W = size[0]
-    H = size[1]
-    cut_rat = np.sqrt(1. - lam)
-    cut_w = np.int(W * cut_rat)
-    cut_h = np.int(H * cut_rat)
+def bbox(shape, lam):
+    # Paper Eq. 2 (FMA): M_alpha is a random box covering a fraction `lam` (alpha in [0, 0.5])
+    # of the spectrum; that region is taken from the original spectrum, the rest stays high-frequency.
+    H, W = shape[:2]
 
-    # uniform
-    cx = np.random.randint(W)
-    cy = np.random.randint(H)
+    cut_ratio = np.sqrt(lam)
+    cut_w = int(W * cut_ratio)
+    cut_h = int(H * cut_ratio)
 
-    bbx1 = np.clip(cx - cut_w // 2, 0, W)
-    bby1 = np.clip(cy - cut_h // 2, 0, H)
-    bbx2 = np.clip(cx + cut_w // 2, 0, W)
-    bby2 = np.clip(cy + cut_h // 2, 0, H)
+    cx = np.random.randint(0, W)
+    cy = np.random.randint(0, H)
 
-    return bbx1, bby1, bbx2, bby2
+    # clip the top-left corner so the box always stays fully inside (area is preserved)
+    x1 = np.clip(cx - cut_w // 2, 0, W - cut_w)
+    y1 = np.clip(cy - cut_h // 2, 0, H - cut_h)
+
+    x2 = x1 + cut_w
+    y2 = y1 + cut_h
+
+    return x1, y1, x2, y2
 
 
 
@@ -118,34 +121,34 @@ class HighFrequencyFilter:
 
 
     def apply_filter(self, images, y=1):
+        """Frequency-Domain Mixed Augmentation, exactly paper Eq. 1-3 (no intermediate abs / rescaling):
+            F    = FFT(I)                                  (Eq. 1, single-channel I)
+            F_h  = Gaussian-high-pass(F)
+            F'_h = (1 - M_alpha) * F_h + M_alpha * F      (Eq. 2, square M_alpha covering alpha in [0, 0.5])
+            I_h  = IFFT(F'_h)                              (Eq. 3)
+        `images` are the already-normalized training tensors, so I_h stays in the same value space as the
+        original-branch input (no per-image min-max normalization). y=0 gives the low-pass variant."""
+        high_freq_results = []
+        D = 70  # Gaussian cutoff (not specified in the paper; authors' code value)
+        for image in images:
+            img = image.permute(1, 2, 0).numpy().astype(np.float32)
+            gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)                 # single-channel I
 
-            high_freq_results = []
-            radius_ratio = 0.5
-            for idx, image in enumerate(images):
+            F_full = np.fft.fftshift(np.fft.fft2(gray))                    # Eq. 1 (centred spectrum)
+            if y == 0:
+                F_h = gaussian_filter_high_f(F_full.copy(), D=D)           # exp(-d^2/2D^2): low-pass template
+            else:
+                F_h = gaussian_filter_low_f(F_full.copy(), D=D)            # 1 - exp(-d^2/2D^2): high-pass template
 
-                img = image.permute(1, 2, 0).numpy()
-                image = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-                D = 70
+            lam = np.random.beta(1.0, 1.0) * 0.5                            # alpha ~ U[0, 0.5]
+            bbx1, bby1, bbx2, bby2 = bbox(F_h.shape, lam)
+            F_mix = F_h                                                     # Eq. 2: inside M_alpha take F,
+            F_mix[bbx1:bbx2, bby1:bby2] = F_full[bbx1:bbx2, bby1:bby2]      #        outside keep F_h
 
-                low_freq_Part_img, high_freq_part_img = self.get_low_high_f(image, radius_ratio, D)
-                if y==0:
-                    use_img = low_freq_Part_img
-                else:
-                    use_img = high_freq_part_img
+            # Eq. 3. The box breaks Hermitian symmetry, so the IFFT is complex in general;
+            # the real part is the (only) real-valued image consistent with Eq. 3.
+            I_h = np.fft.ifft2(np.fft.ifftshift(F_mix)).real.astype(np.float32)
 
-                fshift1 = fft_image(image)
-                fshift2 = fft_image(use_img)
-                lam = np.random.beta(1.0, 1.0) * 0.5
-                bbx1, bby1, bbx2, bby2 = bbox(fshift2.shape, lam)
-                fshift2[bbx1:bbx2, bby1:bby2] = fshift1[bbx1:bbx2, bby1:bby2]
-                use_img = ifft(fshift2)
+            high_freq_results.append(torch.from_numpy(I_h).unsqueeze(0).repeat(3, 1, 1))  # 3 ch for the ViT
 
-                norm_img = cv2.normalize(use_img, None, 0, 255, cv2.NORM_MINMAX)
-                use_img = np.uint8(norm_img)
-                high_freq_part_img = cv2.cvtColor(use_img, cv2.COLOR_GRAY2BGR)
-                transform = transforms.Compose([transforms.ToTensor()])
-                high_freq_part_img = transform(high_freq_part_img)
-
-                high_freq_results.append(high_freq_part_img)
-
-            return high_freq_results
+        return high_freq_results

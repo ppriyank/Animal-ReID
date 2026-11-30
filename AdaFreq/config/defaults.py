@@ -197,4 +197,5 @@ _C.TEST.EVAL = False
 _C.OUTPUT_DIR = "/home/lichenyue/TransReID-main1/TransReID-main1/save/"
 
 _C.INPUT.TIGHT_CROP = None
-_C.ANIMAL_MODE = None 
+_C.ANIMAL_MODE = None
+_C.TEST_MODE = None

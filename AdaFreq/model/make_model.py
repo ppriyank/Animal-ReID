@@ -307,24 +307,15 @@ class build_transformer_Adafreq(nn.Module):
             attention = attention.to("cuda")
             attention = torch.mean(attention, dim=1)
 
-            mask = torch.zeros_like(attention)
+            # Object-aware Dynamic Selection (paper Eq. 6): sort ALL n patches by head-averaged CLS attention
+            # and keep the top Z = mu * n (mu = 0.5, self.base.num_select).
+            _, indices = torch.topk(attention, self.base.num_select, dim=1, largest=True)
+            indices = torch.sort(indices, dim=1).values + 1  # patch index -> token index (token 0 is CLS)
 
-            for i in range(attention.shape[0]):
-
-                _, indices = torch.topk(attention[i, :-1], 220, largest=True)
-                mask[i][indices+1] = 1
-
-            need = []
-            for i in range(mask.shape[0]):
-                positions_of_ones = torch.nonzero(mask[i] == 1)
-
-                if not torch.any(positions_of_ones == 0):
-                    value_to_add = torch.tensor([0], dtype=positions_of_ones.dtype, device=positions_of_ones.device)
-                    positions_of_ones = torch.cat((positions_of_ones, value_to_add.view(1, -1)), dim=0)
-                    positions_of_ones = positions_of_ones.squeeze()
-
-                need.append(positions_of_ones)
-            need = torch.stack(need, dim=0)
+            # CLS token (index 0) must come FIRST: high_feat = high_feat_1[:, 0] reads position 0,
+            # and the L1 loss compares ori_part[:, 1:] vs high_feat_1[:, 1:] (patches only).
+            cls_idx = torch.zeros(indices.shape[0], 1, dtype=indices.dtype, device=indices.device)
+            need = torch.cat((cls_idx, indices), dim=1)  # (B, Z + 1)
             save = []
 
             for i, patch in enumerate(global_feat_1):

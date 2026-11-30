@@ -387,7 +387,9 @@ class TransReID(nn.Module):
 
         self.cls_token = nn.Parameter(torch.zeros(1, 1, embed_dim))
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches + 1, embed_dim))
-        self.pos_embed_1 = nn.Parameter(torch.zeros(1, 220 + 1, embed_dim).cuda())
+        # AdaFreq ODS: number of selected high-frequency patches Z = mu * n, mu = 0.5 (paper Impl. details)
+        self.num_select = int(0.5 * num_patches)
+        self.pos_embed_1 = nn.Parameter(torch.zeros(1, self.num_select + 1, embed_dim).cuda())
         self.cam_num = camera
         self.view_num = view
         self.sie_xishu = sie_xishu

@@ -9,7 +9,7 @@ MODEL:
   NO_MARGIN: True
   TRANSFORMER_TYPE: 'vit_base_patch16_224_TransReID'
   STRIDE_SIZE: [12, 12]
-  JPM: False
+  JPM: True   # True -> build_transformer_Adafreq (AdaFreq model); False -> plain TransReID baseline
   SHIFT_NUM: 8
   RE_ARRANGE: False
 
@@ -40,7 +40,7 @@ DATALOADER:
 SOLVER:
   OPTIMIZER_NAME: 'SGD'
   MAX_EPOCHS: 150
-  BASE_LR: 0.01
+  BASE_LR: 0.001   # paper (arXiv 2410.06977, Impl. details): 0.001 @ batch 32 (8 ids x 4)
   IMS_PER_BATCH: 32
   WARMUP_METHOD: 'linear'
   LARGE_FC_LR: False

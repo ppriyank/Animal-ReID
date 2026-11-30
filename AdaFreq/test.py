@@ -1,9 +1,10 @@
 import os
+import torch
 from config import cfg
 import argparse
 from datasets import make_dataloader
 from model import make_model
-from processor import do_inference
+from processor import do_inference, evluation
 from utils.logger import setup_logger
 
 if __name__ == "__main__":
@@ -15,11 +16,6 @@ if __name__ == "__main__":
                         nargs=argparse.REMAINDER)
     parser.add_argument("--local_rank", default=0, type=int)
     args = parser.parse_args()
-
-    args = parser.parse_args()
-    if cfg.MODEL.DIST_TRAIN:
-        torch.cuda.set_device(args.local_rank)
-
 
     if args.config_file != "":
         cfg.merge_from_file(args.config_file)
@@ -47,7 +43,10 @@ if __name__ == "__main__":
     model = make_model(cfg, num_class=num_classes, camera_num=camera_num, view_num = view_num)
     model.load_param(cfg.TEST.WEIGHT)
 
-    if cfg.DATASETS.NAMES == 'VehicleID':
+    if cfg.ANIMAL_MODE == True:
+        model = model.cuda()
+        evluation(cfg, model, val_loader, num_query, device="cuda", output = logger.info, epoch=-1)
+    elif cfg.DATASETS.NAMES == 'VehicleID':
         for trial in range(10):
             train_loader, train_loader_normal, val_loader, num_query, num_classes, camera_num, view_num = make_dataloader(cfg)
             rank_1, rank5 = do_inference(cfg,

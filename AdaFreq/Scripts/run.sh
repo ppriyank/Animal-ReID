@@ -12,26 +12,19 @@ ROOT=/data/priyank/synthetic/Animals
 DATASET='iPanda-50'
 VIT=/home/priyank/Animal-ReID/jx_vit_base_p16_384-83fb41ba.pth
 NAME=AdaFreq_$DATASET
+CONFIG=configs/ATRW/vit_transreid_stride.yml
+# paper: BASE_LR 0.001 @ batch 32 (8 ids x 4 imgs)
+LR=0.001
 mkdir -p log/$NAME
 
-# train
-CUDA_VISIBLE_DEVICES=1 python -m torch.distributed.launch --nproc_per_node=1  --master_port 51119 \
-   --use_env train.py --config_file configs/ATRW/vit_transreid_stride.yml \
+# train  (MODEL.JPM True selects the AdaFreq model)
+CUDA_VISIBLE_DEVICES=0 python -m torch.distributed.launch --nproc_per_node=1 --master_port 51119 \
+   --use_env train.py --config_file $CONFIG \
    MODEL.DIST_TRAIN True DATASETS.NAMES $DATASET DATASETS.ROOT_DIR $ROOT ANIMAL_MODE True \
-   MODEL.JPM True MODEL.PRETRAIN_PATH $VIT OUTPUT_DIR log/$NAME > log/$NAME/train.txt 2>&1
-
+   MODEL.JPM True MODEL.PRETRAIN_PATH $VIT SOLVER.IMS_PER_BATCH 32 SOLVER.BASE_LR $LR SOLVER.EVAL_PERIOD 1 \
+   OUTPUT_DIR log/$NAME > log/$NAME/train.txt 2>&1
 
 # test
-python ./Adafreq/test.py --config_file ./Adafreq/configs/ATRW/vit_transreid_stride.yml MODEL.DEVICE_ID "('2')"
-
-
-
-
-
-
-
-
-
-
-
-
+python test.py --config_file $CONFIG MODEL.DIST_TRAIN False MODEL.DEVICE_ID "('0')" \
+   ANIMAL_MODE True MODEL.JPM True DATASETS.NAMES $DATASET DATASETS.ROOT_DIR $ROOT MODEL.PRETRAIN_PATH $VIT \
+   TEST.WEIGHT log/$NAME/transformer_best.pth TEST_MODE True OUTPUT_DIR log/$NAME > log/$NAME/test.txt 2>&1

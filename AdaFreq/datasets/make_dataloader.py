@@ -60,8 +60,21 @@ def val_collate_fn(batch):
     return torch.stack(imgs, dim=0), pids, camids, camids_batch, viewids, img_paths
 
 def make_dataloader(cfg):
+    # AdaFreq paper (Impl. details): "random rotations of 15 degrees, random adjustments to brightness and
+    # contrast with a 50% probability each, and padding of 10 pixels" -> INPUT.RO_DEGREE / BRIGHT_PROB /
+    # CONTRAST_PROB in the config. Jitter strength is not given in the paper; 0.2 is used.
+    if cfg.ANIMAL_MODE:
+        paper_aug = [
+            T.RandomRotation(cfg.INPUT.RO_DEGREE),
+            T.RandomApply([T.ColorJitter(brightness=0.2)], p=cfg.INPUT.BRIGHT_PROB),
+            T.RandomApply([T.ColorJitter(contrast=0.2)], p=cfg.INPUT.CONTRAST_PROB),
+        ]
+    else:
+        paper_aug = []
+
     train_transforms = T.Compose([
             T.Resize(cfg.INPUT.SIZE_TRAIN, interpolation=3),
+            *paper_aug,
             T.RandomHorizontalFlip(p=cfg.INPUT.PROB),
             T.Pad(cfg.INPUT.PADDING),
             T.RandomCrop(cfg.INPUT.SIZE_TRAIN),
@@ -78,7 +91,7 @@ def make_dataloader(cfg):
 
     num_workers = cfg.DATALOADER.NUM_WORKERS
 
-    dataset = __factory[cfg.DATASETS.NAMES](root=cfg.DATASETS.ROOT_DIR)
+    dataset = __factory[cfg.DATASETS.NAMES](root=cfg.DATASETS.ROOT_DIR, test_mode=cfg.TEST_MODE)
 
     if cfg.DATASETS.NAMES == 'GZCD' or cfg.INPUT.TIGHT_CROP:
         IMAGE_DATASET = ImageDataset_Crop
