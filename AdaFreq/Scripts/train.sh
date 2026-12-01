@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=A_1
+#SBATCH --job-name=A_3
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem24
+#SBATCH -C gmem48
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
@@ -92,8 +92,8 @@ LOG=10000
 items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
 LOG=50
 
-# items=("Dog")
-# LOG=10000
+items=("Dog")
+LOG=10000
 
 
 NAME_TAG='AdaFreq-ViT'
@@ -123,7 +123,7 @@ done
 
 
 # srun --pty bash 
-rsync -a ucf_output/* ucf2:~/Animal-ReID/AdaFreq/ucf_output/
+rsync -a ~/Animal-ReID/AdaFreq/ucf_output/* ucf2:~/Animal-ReID/AdaFreq/ucf_output/
 
 
 

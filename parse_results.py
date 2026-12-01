@@ -55,6 +55,8 @@ SOTA = {
     "Giraffe": [49.1, 47.8, 40.2],
 }
 SOTA_ROW = "SOTA"
+AVG = "Avg"        # extra column group: mean of each metric over the datasets a model has
+PARTIAL = "†"      # marks an Avg computed over fewer than all datasets (not ranked)
 
 def split_name(fname):
     stem = os.path.splitext(fname)[0]
@@ -206,23 +208,40 @@ def main():
         res = table.get((model, d), (None, None))[0]
         return None if res is None else res.get(m)
 
+    # ---- overall average over datasets (Avg column group) ----
+    partial = set()  # models whose Avg does not cover every dataset
+    for model in models:
+        avg = {}
+        for m in METRICS:
+            vs = [v for v in (val(model, d, m) for d in DATASETS) if v is not None]
+            if vs:
+                avg[m] = sum(vs) / len(vs)
+                if len(vs) < len(DATASETS):
+                    partial.add(model)
+        if avg:
+            table[(model, AVG)] = (avg, "T")
+    COLS = DATASETS + [AVG]
+
     # ---- CSV (one header row with dataset/metric pairs) ----
     if csv_path:
         with open(csv_path, "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["Model"] + [f"{d}/{m}" for d in DATASETS for m in METRICS])
+            w.writerow(["Model"] + [f"{d}/{m}" for d in COLS for m in METRICS] + ["Avg datasets"])
             for model in models:
                 row = [model]
-                for d in DATASETS:
-                    row += ["" if val(model, d, m) is None else val(model, d, m) for m in METRICS]
+                for d in COLS:
+                    v = [val(model, d, m) for m in METRICS]
+                    row += ["" if x is None else (round(x, 2) if d == AVG else x) for x in v]
+                row.append(sum(any(val(model, d, m) is not None for m in METRICS) for d in DATASETS))
                 w.writerow(row)
 
     # ---- rank each (dataset, metric) column: 1 = highest, 2 = second highest (ties share a rank) ----
     rank = {}
-    for d in DATASETS:
+    for d in COLS:
         for m in METRICS:
             vals = sorted({round(val(mo, d, m), 1) for mo in models
-                           if mo not in refs_set and val(mo, d, m) is not None}, reverse=True)
+                           if mo not in refs_set and val(mo, d, m) is not None
+                           and not (d == AVG and mo in partial)}, reverse=True)
             for r, v in enumerate(vals[:2], 1):
                 rank[(d, m, v)] = r
 
@@ -233,14 +252,16 @@ def main():
         ansi_minp = {1: "\033[1;31m", 2: "\033[1;34m"}  # mINP: red = best, blue = 2nd
         has_tag = not args.no_tag and any(t != "T" for _, t in table.values())
         tag_w = 2 if has_tag else 0              # room for " B" / " *"
+        mark_w = len(PARTIAL) if partial else 0   # room for the partial-Avg mark
         # metric column widths: just wide enough for the name and the widest value
         mw = [max([len(m)] + [len(f"{res[m]:.1f}") for res, _ in table.values() if m in res]) for m in METRICS]
         mw[-1] += tag_w
+        mw = [w + mark_w for w in mw]
         mw = [max(w, args.col_width) for w in mw]  # widen to --col_width if requested
         mod_w = max(len("Model"), *(len(m) for m in models))
         sep = "│"                                 # between metrics (no padding, keeps table narrow)
         grp_w = sum(mw) + len(sep) * (len(METRICS) - 1)  # width of one dataset group
-        grp_w = max(grp_w, *(len(d) for d in DATASETS))
+        grp_w = max(grp_w, *(len(d) for d in COLS))
 
         def group(cells):
             return sep.join(cells)
@@ -256,32 +277,41 @@ def main():
                 return "-".rjust(mw[i] - tw - 2).ljust(mw[i])
             txt = f"{res[m]:.1f}"
             r = None if model in refs_set else rank.get((d, m, round(res[m], 1)))
+            if d == AVG and model in partial:
+                r = None
             t = f" {tag}" if last and tag != "T" and not args.no_tag else ""
+            if d == AVG:  # Avg: mark partial averages instead of a source tag
+                t = PARTIAL if model in partial else ""
+                tw = mark_w
             plain = txt.rjust(mw[i] - tw) + t.ljust(tw)
             if color and r:
                 c = ansi_minp[r] if m == "mINP" else ansi[r]
                 plain = plain.replace(txt, f"{c}{txt}\033[0m", 1)
             return plain
 
-        rule = lambda ch, cross: ch * (mod_w + 1) + cross + cross.join([ch * grp_w] * len(DATASETS))
+        rule = lambda ch, cross: ch * (mod_w + 1) + cross + cross.join([ch * grp_w] * len(COLS))
         out = [
-            line("Model".ljust(mod_w), [d.center(grp_w) for d in DATASETS]),
+            line("Model".ljust(mod_w), [d.center(grp_w) for d in COLS]),
             line(" " * mod_w, [group([m.rjust(w - (tag_w if j == len(METRICS) - 1 else 0)).ljust(w)
                                       for j, (m, w) in enumerate(zip(METRICS, mw))])
                                + " " * (grp_w - (sum(mw) + len(sep) * (len(METRICS) - 1)))
-                               for _ in DATASETS]),
+                               for _ in COLS]),
             rule("━", "╋"),
         ]
         for model in models:
             out.append(line(model.ljust(mod_w),
                             [group([cell(model, d, i, m) for i, m in enumerate(METRICS)]).ljust(grp_w)
-                             for d in DATASETS]))
+                             for d in COLS]))
             if model == last_ref:
                 out.append(rule("─", "╂"))
+        out.append(rule("━", "┻"))  # closing line after all models
         legend = ("green = best, yellow = 2nd best per column (mINP: red = best, blue = 2nd)"
                   if color else "ranked per column")
         notes = ["", "B = best val epoch, no test run yet; * = run still in progress; "
                      "no tag = test-mode EVAL"] if args.tag else []
+        if partial:
+            notes += ["", f"Avg = mean over datasets; {PARTIAL} = averaged over only the datasets "
+                          f"the model has (not ranked)"]
         return "\n".join([legend, "", *out, *notes])
 
 
@@ -291,13 +321,13 @@ def main():
         colors = {1: "green", 2: "orange"}
         SEP = "┃"
         header = ["Model"]
-        for d in DATASETS:
+        for d in COLS:
             header += [SEP] + [f"{d} {m}" if i == 0 else m for i, m in enumerate(METRICS)]
         lines = ["| " + " | ".join(header) + " |",
                  "|:--|" + "|".join(":-:" for _ in range(len(header) - 1)) + "|"]
         for model in models:
             row = [model]
-            for d in DATASETS:
+            for d in COLS:
                 res, tag = table.get((model, d), (None, None))
                 row.append(SEP)
                 for i, m in enumerate(METRICS):
@@ -309,10 +339,12 @@ def main():
                         row.append(f"*{txt}*")
                         continue
                     r = rank.get((d, m, round(res[m], 1)))
+                    if d == AVG and model in partial:
+                        r, txt = None, txt + PARTIAL
                     if r:
                         c = {1: "red", 2: "blue"}[r] if m == "mINP" else colors[r]
                         txt = f"$\\color{{{c}}}{{\\textbf{{{txt}}}}}$"
-                    if i == len(METRICS) - 1 and tag != "T" and not args.no_tag:
+                    if i == len(METRICS) - 1 and tag != "T" and not args.no_tag and d != AVG:
                         txt += f" ({tag})"
                     row.append(txt)
             lines.append("| " + " | ".join(row) + " |")
@@ -321,6 +353,8 @@ def main():
             *lines,
             *(["", "(B) = best val epoch, no test run yet; (*) = run still in progress; "
                    "no tag = test-mode EVAL"] if args.tag else []),
+            *(["", f"Avg = mean over datasets; {PARTIAL} = averaged over only the datasets "
+                   f"the model has (not ranked)."] if partial else []),
         ])
 
     print(to_terminal(sys.stdout.isatty()))
@@ -343,6 +377,9 @@ if __name__ == "__main__":
 # python Script/parse_results.py --log_dir=ucf_output/Done/ --col_width=6
 # python Script/parse_results.py --log_dir ucf_output/Done/ --existing_dir ../TransReID/ucf_output/ <other>/ucf_output/ --col_width=6
 # python Script/parse_results.py --log_dir ucf_output/Done/ --existing_dir ../TransReID/ucf_output/ --col_width=6
+
+# python parse_results.py --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir /TransReID/ucf_output/ AdaFreq/ucf_output/ RotTrans/ucf_output/ --col_width=4
+
 
 
 
