@@ -244,9 +244,19 @@ _C.TRAIN_DUMP = None
 _C.GRAD_CAM = None
 _C.ANALYSIS_STATS = None
 _C.AUX_DUMP = None
-
+_C.TRAIN_step_FN = None
 _C.ANIMAL_MODE = None
 _C.DATA.TIGHT_CROP = None
 _C.MODEL.LORA = None
+
+
 _C.DATA.PARTS = ["Eyes", "Mouth", "Mouth", "Ear", "Tail", "Legs", "Wings"]
-_C.TRAIN_step_FN = None
+# train_w_parts: weights of the part attention vs heatmap losses (loss/custom_loss.py)
+_C.TRAIN.PART_KL_WT = 1.0     # Part_KL_Loss
+_C.TRAIN.PART_FOCAL_WT = 1.0  # Part_Focal_Loss
+_C.TRAIN.PART_DIV_WT = 1.0  # Part_Divergence Loss
+_C.MODEL.TOP_K = 1  
+
+
+_C.TRAIN.JS_DIV = False  
+_C.TRAIN.PART_KL_SMOOTH = 0.2 

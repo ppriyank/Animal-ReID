@@ -9,8 +9,8 @@ from torchvision.utils import save_image
 from utils.meter import AverageMeter
 from einops import rearrange, repeat
 
-from tools.utils import normalize, rearrange_mlr, expand_input, reverse_arrange, overlay_heatmap
-
+from tools.utils import normalize, rearrange_mlr, expand_input, reverse_arrange, overlay_heatmap, _dump_heatmaps
+from loss.custom_loss import Diverse_Loss, Part_KL_Loss, Part_Focal_Loss
 
 def setup_grad_cam (model , use_wrapper=None, n_head_tokens=2, chosen_index=-1, DUMP_FOLDER=None):
     def reshape_transform(tensor, height=16, width=16, n_head_tokens=n_head_tokens):
@@ -492,7 +492,13 @@ def train_w_parts(cfg, model, train_loader, optimizer, optimizer_center, loss_fn
     log_period = cfg.SOLVER.LOG_PERIOD
     logger = logging.getLogger("EVA-attribure.train")
     
-    
+    Diversity_loss = Diverse_Loss(eps=1e-8, reduction="mean")
+    Part_KL = Part_KL_Loss(smoothing=cfg.TRAIN.PART_KL_SMOOTH, Jensen_Shannon_div=cfg.TRAIN.JS_DIV)
+    Part_Focal = Part_Focal_Loss(gamma=2.0, beta=4.0, neg_weight=0.1)
+    # running mean of each loss term over the epoch, weighted as it enters the total (they sum to Loss)
+    # reid = loss_fn (ID + triplet, weighted inside make_loss)
+    term_meters = {k: AverageMeter() for k in ("reid", "div", "kl", "focal")}
+    n_no_mass = 0  # visible parts whose attention has (almost) no mass on the patches, left out of KL / focal
 
     model.train()
     for idx, data in enumerate(train_loader):
@@ -500,26 +506,35 @@ def train_w_parts(cfg, model, train_loader, optimizer, optimizer_center, loss_fn
         
         heatmap = meta['heatmap'].cuda(non_blocking=True)
         heatmap_exists = meta['part_mask'].cuda(non_blocking=True)
-
-        save_image(overlay_heatmap(samples, heatmap, heatmap_exists), "temp3.png")
-        overlay_heatmap
-        import pdb
-        pdb.set_trace()
+        # save_image(overlay_heatmap(samples, heatmap, heatmap_exists), "temp3.png")
+        # save_image(heatmap.reshape(-1, 1, 224, 224), "temp4.png")
         
-        # save_image (normalize(samples), "temp.png")
         optimizer.zero_grad()
         optimizer_center.zero_grad()
         with amp.autocast(enabled=True):
-            if cfg.MODEL.ADD_META:
-                if cfg.MODEL.CLOTH_ONLY:
-                    score, feat = model(samples, clothes)
-                else:
-                    score, feat = model(samples, clothes, meta)
-            else:
-                score, feat = model(samples)
-        loss = loss_fn(score, feat, targets, camids, training_mode=training_mode)
+            score, feat, feat_parts, atten = model(samples)
+
+        # _dump_heatmaps(samples, atten, heatmap, heatmap_exists, path="train.png",)
+        # atten Batch, Parts, HW
+        # heatmap : batch, Parts, 224, 224 
+        feat = feat + feat_parts.mean(1)
+        
+        terms = {
+            "reid": loss_fn(score, feat, targets, camids, training_mode=training_mode),
+            "div": cfg.TRAIN.PART_DIV_WT * Diversity_loss(feat_parts),
+            # part attention vs heatmap; heatmap_exists marks the parts the sample's dataset labels
+            "kl": cfg.TRAIN.PART_KL_WT * Part_KL(atten, heatmap, heatmap_exists),
+            "focal": cfg.TRAIN.PART_FOCAL_WT * Part_Focal(atten, heatmap, heatmap_exists),
+        }
+        loss = sum(terms.values())
+        for k, v in terms.items():
+            term_meters[k].update(v.item(), samples.shape[0])
+        n_no_mass += Part_KL.n_no_mass
+
         if cfg.TENSORBOARD:
             train_writer.add_scalar('loss', loss.item(), epoch)
+            for k, v in terms.items():
+                train_writer.add_scalar(f'loss_{k}', v.item(), epoch)
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
@@ -538,9 +553,11 @@ def train_w_parts(cfg, model, train_loader, optimizer, optimizer_center, loss_fn
 
         torch.cuda.synchronize()
         if (idx + 1) % log_period == 0:
-            logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f}, Acc: {:.3f}, Base Lr: {:.2e}"
-                        .format(epoch, (idx + 1), len(train_loader),
-                                loss_meter.avg, acc_meter.avg, scheduler._get_lr(epoch)[0]))
+            logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f} (ReID {:.3f}, Div {:.3f}, KL {:.3f}, Focal {:.3f}), "
+                        "Acc: {:.3f}, Base Lr: {:.2e}, Parts w/o attention: {}"
+                        .format(epoch, (idx + 1), len(train_loader), loss_meter.avg,
+                                *(term_meters[k].avg for k in ("reid", "div", "kl", "focal")),
+                                acc_meter.avg, scheduler._get_lr(epoch)[0], n_no_mass))
     return idx 
     
 

@@ -1,4 +1,5 @@
 import time
+import math
 import datetime
 import logging
 import numpy as np
@@ -8,7 +9,7 @@ from torch import distributed as dist
 
 
 from torchvision.utils import save_image 
-from tools.utils import normalize
+from tools.utils import normalize, _dump_heatmaps
 
 @torch.no_grad()
 def extract_img_feature(model, dataloader, device=None, cfg=None, evaluator=None ):
@@ -66,5 +67,166 @@ def test_animals(cfg, model, val_loader, logger, device, epoch=None, rank_writer
         mAP_writer.add_scalar('mAP', mAP, epoch)
     torch.cuda.empty_cache()
     return rank1, mAP, mINP
+
+
+
+
+
+
+
+HEATMAP_METRICS = ("pointing", "chance", "mass_on_part", "auc", "cc", "js", "no_attention")
+
+
+def heatmap_metrics(atten, heatmap, part_mask, region_thr=0.5, eps=1e-8):
+    """Per-map quality of part attention against the ground-truth part heatmaps, on the attention's patch grid.
+
+    atten (B, P, h, w) part-token -> patch attention; heatmap (B, P, H, W) in [0, 1]; part_mask (B, P).
+    A map is scored if part_mask is True and its heatmap is not blank (an invisible part has no location).
+    Part region: patches whose max-pooled heatmap is >= region_thr * the map's peak.
+    Returns {metric: (B, P) tensor}, NaN where the metric is undefined, and the (B, P) valid mask:
+        pointing      1 if the most attended patch lies in the part region            (higher is better);
+                      with tied maxima, the share of the tied patches in the region (expected hit rate)
+        chance        fraction of patches in the region: pointing rate of random attention
+        mass_on_part  share of the attention that falls in the region                 (higher)
+        auc           ROC-AUC of attention ranking region patches above the rest       (higher, 0.5 = chance)
+        cc            Pearson correlation of attention and the area-pooled heatmap     (higher)
+        js            Jensen-Shannon divergence of the two maps as distributions      (lower, max log 2)
+        no_attention  1 if the attention map has no positive mass                      (should be 0)
+    A map with no attention mass is scored as a failure, not dropped (dropping it would reward a model
+    whose attention collapses): pointing 0, mass_on_part 0, auc 0.5 (no ranking), js log 2 (no
+    distribution to compare), cc undefined (NaN).
+    """
+    atten, heatmap = atten.float(), heatmap.float().to(atten.device)
+    a = atten.flatten(2).clamp(min=0)                                          # B, P, N
+    y_max = F.adaptive_max_pool2d(heatmap, atten.shape[-2:]).flatten(2)        # B, P, N
+    y_avg = F.adaptive_avg_pool2d(heatmap, atten.shape[-2:]).flatten(2)
+    peak = y_max.amax(-1, keepdim=True)
+    valid = peak.squeeze(-1) > 0
+    if part_mask is not None:
+        valid = valid & part_mask.to(device=atten.device, dtype=torch.bool)
+    region = (y_max >= region_thr * peak) & (peak > 0)
+    N = a.shape[-1]
+    n_pos = region.sum(-1).float()
+    n_neg = N - n_pos
+    nan = torch.full_like(n_pos, float("nan"))
+
+    mass = a.sum(-1)
+    has_mass = mass > eps                                                     # B, P
+    m = {}
+    # expected hit rate over all tied maxima (argmax would always pick the first tied patch)
+    top = a == a.amax(-1, keepdim=True)
+    m["pointing"] = (top & region).sum(-1).float() / top.sum(-1).float()
+    m["chance"] = n_pos / N
+    p = a / mass.unsqueeze(-1).clamp(min=eps)
+    m["mass_on_part"] = (p * region).sum(-1)
+    # AUC = P(attention of a region patch > attention of an outside patch), from the rank sum (ties -> average)
+    ranks = _average_ranks(a)
+    auc = (ranks * region).sum(-1) - n_pos * (n_pos + 1) / 2
+    m["auc"] = torch.where((n_pos > 0) & (n_neg > 0), auc / (n_pos * n_neg).clamp(min=1), nan)
+    ac, yc = a - a.mean(-1, keepdim=True), y_avg - y_avg.mean(-1, keepdim=True)
+    den = ac.norm(dim=-1) * yc.norm(dim=-1)
+    m["cc"] = torch.where(den > eps, (ac * yc).sum(-1) / den.clamp(min=eps), nan)
+    t = y_avg / y_avg.sum(-1, keepdim=True).clamp(min=eps)
+    mid = 0.5 * (t + p)
+    kl = lambda u, v: (u * (u.clamp(min=eps).log() - v.clamp(min=eps).log())).sum(-1)
+    m["js"] = 0.5 * (kl(t, mid) + kl(p, mid))
+    # no attention mass: explicit failure scores (see docstring)
+    fail = {"pointing": 0.0, "mass_on_part": 0.0, "auc": 0.5, "cc": float("nan"), "js": math.log(2)}
+    for k, v in fail.items():
+        m[k] = torch.where(has_mass, m[k], torch.full_like(m[k], v))
+    m["no_attention"] = (~has_mass).float()
+    for k in m:
+        m[k] = torch.where(valid, m[k], nan)
+    return m, valid
+
+
+def _average_ranks(x):
+    """1-based ranks along the last dim, ties given their average rank."""
+    order = x.argsort(-1)
+    ranks = torch.empty_like(x)
+    ranks.scatter_(-1, order, torch.arange(1, x.shape[-1] + 1, device=x.device, dtype=x.dtype).expand_as(x))
+    # average ranks over ties (attention maps can have exact ties, e.g. underflow to 0 in fp16)
+    eq = x.unsqueeze(-1) == x.unsqueeze(-2)                                     # B, P, N, N
+    return (eq.float() @ ranks.unsqueeze(-1)).squeeze(-1) / eq.sum(-1).float()
+
+
+@torch.no_grad()
+def extract_img_heatmaps(model, dataloader, device=None, cfg=None, evaluator=None, dump=None):
+    """Runs the model (eval mode returns part attention, B x P x h x w) over the test set and accumulates
+    heatmap_metrics per part. Returns sums / counts of shape (P, len(HEATMAP_METRICS)), all-reduced over
+    ranks, and the dataset's part names. dump: path of a png showing ground truth vs attention for the
+    first batch (rank 0)."""
+    parts = list(dataloader.dataset.parts)
+    sums = torch.zeros(len(parts), len(HEATMAP_METRICS), device=device, dtype=torch.float64)
+    counts = torch.zeros_like(sums)
+    
+    for n_iter, data in enumerate(dataloader):
+        imgs = data[0].to(device)
+        meta = data[5]
+        heatmap = meta['heatmap'].to(device, non_blocking=True)
+        heatmap_exists = meta['part_mask'].to(device, non_blocking=True)
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            atten = model(imgs)
+        
+        m, valid = heatmap_metrics(atten, heatmap, heatmap_exists)
+        for j, k in enumerate(HEATMAP_METRICS):
+            ok = ~torch.isnan(m[k])
+            sums[:, j] += torch.nan_to_num(m[k]).sum(0).double()
+            counts[:, j] += ok.sum(0).double()
+
+        if dump and n_iter == 0 and (not dist.is_initialized() or dist.get_rank() == 0):
+            _dump_heatmaps(imgs, atten, heatmap, heatmap_exists, dump)
+
+    if dist.is_initialized():
+        dist.all_reduce(sums)
+        dist.all_reduce(counts)
+    return sums, counts, parts
+
+
+def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, rank_writer=None, mAP_writer=None, prefix=None, dump=None, evaluator=None):
+    """Quality of the part attention maps against the ground-truth part heatmaps on the test split.
+    Returns (pointing game accuracy, mean AUC), both in [0, 1] or NaN when undefined (no map defines it),
+    in the places evaluate_fn expects (rank1, mAP), so model selection / early stopping use the pointing game."""
+    logger = logging.getLogger('EVA-attribure')
+    since = time.time()
+    model.eval()
+    torch.cuda.synchronize()
+    output = logger.info
+
+    dump_path = None
+    if dump:
+        import os
+        dump_path = os.path.join(cfg.OUTPUT_DIR, f"heatmaps_epoch{epoch}.png")
+    sums, counts, parts = extract_img_heatmaps(model, val_loader, device=device, cfg=cfg, dump=dump_path)
+    # NaN where a metric has no defined value (e.g. AUC when the part region covers every patch), never 0
+    nan = torch.tensor(float("nan"), dtype=sums.dtype, device=sums.device)
+    per_part = torch.where(counts > 0, sums / counts.clamp(min=1), nan).cpu()
+    tot_s, tot_c = sums.sum(0), counts.sum(0)
+    overall = torch.where(tot_c > 0, tot_s / tot_c.clamp(min=1), nan).cpu()     # over all scored maps
+    n_maps = counts[:, HEATMAP_METRICS.index("chance")].long().cpu()          # chance is defined for every scored map
+
+    if not dist.is_initialized() or dist.get_rank() == 0:
+        col = {"pointing": "Pointing", "chance": "(chance)", "mass_on_part": "Mass on part",
+               "auc": "AUC", "cc": "CC", "js": "JS (lower)", "no_attention": "No attention"}
+        head = f"{'Part':10}{'# maps':>8}" + "".join(f"{col[k]:>14}" for k in HEATMAP_METRICS)
+        fmt = lambda v, k: f"{'-':>14}" if math.isnan(v) else (f"{v:>14.3f}" if k in ("cc", "js") else f"{v:>14.1%}")
+        output(f"Part attention vs ground-truth heatmaps : {cfg.DATA.DATASET} ---------------------------------")
+        output(head)
+        for i, name in enumerate(parts):
+            output(f"{name:10}{int(n_maps[i]):>8}" + "".join(fmt(per_part[i, j].item(), k) for j, k in enumerate(HEATMAP_METRICS)))
+        output(f"{'All':10}{int(n_maps.sum()):>8}" + "".join(fmt(overall[j].item(), k) for j, k in enumerate(HEATMAP_METRICS)))
+        output(f"time {time.time() - since:.0f}s ------------------------------------------------------------------------------------")
+
+    # NaN if undefined: eval_step's comparisons (rank1 > best, rank1 + drop < best) are False for NaN, so an
+    # undefined score is never taken as the best epoch and never triggers early stopping
+    pointing = overall[HEATMAP_METRICS.index("pointing")].item()
+    auc = overall[HEATMAP_METRICS.index("auc")].item()
+    logger.info("Validation Results - Epoch: {}".format(epoch))
+    if rank_writer:
+        rank_writer.add_scalar('pointing_game', pointing, epoch)
+        mAP_writer.add_scalar('attention_auc', auc, epoch)
+    torch.cuda.empty_cache()
+    return pointing, auc
+
 
 

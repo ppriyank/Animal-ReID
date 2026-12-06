@@ -26,7 +26,7 @@ from collections import defaultdict
 import pickle
 import sys 
 from torchvision.utils import save_image 
-from .eval_animals import test_animals
+from .eval_animals import test_animals, test_key_points_animals
 
 def default_img_loader(cfg, data, ):
     text = None
@@ -101,7 +101,10 @@ def evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, 
     elif 'ccvid' in cfg.DATA.DATASET :
         rank1, mAP = vid_test(cfg, model, val_loader[0], val_loader[1], dataset, device, dump_w_index=eval_mode, dump=do_dump)
     elif cfg.ANIMAL_MODE:
-        rank1, mAP, mINP = test_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)
+        if 'Animal_Parts' in cfg.DATA.DATASET:
+            rank1, mAP = test_key_points_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)
+        else:
+            rank1, mAP, mINP = test_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)
     if 'mevid' in cfg.DATA.DATASET: 
         if dist.get_rank() == 0:
             st = "\n"

@@ -543,14 +543,18 @@ class ImageDataset_Parts(ImageDataset):
         "Wings": 2.5,
     }
 
-    def __init__(self, Parts=None, sigma_frac=0.05, min_sigma=4.0, part_radius=None, **kwargs ):
+    def __init__(self, Parts=None, sigma_frac=0.05, min_sigma=4.0, part_radius=None, transform=None, **kwargs ):
         # self.parts = [ "Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings" ]
         self.parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order
         self.sigma_frac = sigma_frac  # Gaussian sigma as a fraction of the keypoint extent (animal size)
         self.min_sigma = min_sigma    # in image pixels, so tiny parts still cover a few pixels
         # override some or all of PART_RADIUS, e.g. part_radius={"Wings": 3.0}
         self.part_radius = {**self.PART_RADIUS, **(part_radius or {})}
-        super().__init__(**kwargs)
+        
+        # heatmap cannot have random erasing heatmaps 
+        self.heatmap_transform = transform
+        self.heatmap_transform = T.Compose([t for t in transform.transforms if not isinstance(t, (T.Normalize, T.RandomErasing))])
+        super().__init__(transform=transform, **kwargs)
         # self.__getitem__( 0 )
         # self.__getitem__( 20000 )
         # self.__getitem__( 25000 )
@@ -612,7 +616,7 @@ class ImageDataset_Parts(ImageDataset):
         for hm in heatmaps:
             if id(hm) not in done:
                 set_seed(seed)
-                done[id(hm)] = self.transform(hm)[:1]
+                done[id(hm)] = self.heatmap_transform(hm)[:1]
         heatmap = torch.cat([done[id(hm)] for hm in heatmaps], 0)
         # save_image(overlay_heatmap(img, heatmap, part_mask, PART_COLORS=self.PART_COLORS), "temp2.png")
         

@@ -164,7 +164,9 @@ class Animal_Parts(object):
     pids: every dataset gets its own contiguous block (in DATASETS order), so pids never overlap across
     datasets, and a pid is at the same level everywhere: a species / breed where the dataset labels one
     (AnimalWeb, DogFLW, CUB), else one individual animal (Animal_Pose: one photo). `datasets=[...]` loads a
-    subset; pids keep their global values.
+    subset; pids keep their global values in self.test and in pid2name / pid_ranges.
+    self.train holds training labels instead: the train pids relabelled 0 .. num_train_pids - 1, so test-only
+    pids get no classifier output (self.train_label2pid[label] = global pid).
 
     self.train / self.test: (image_path, pid, cam_id, clothes_id=0, parts) with
         parts = {part: [(kind, animal, (n, 2) float32 array of (x, y)), ...]}: one entry per shape of the
@@ -223,7 +225,14 @@ class Animal_Parts(object):
                              [e for e in self.test if lo <= e[1] <= hi])
         self.print_stats("All datasets", self.train, self.test)
 
-        self.num_train_pids = len({e[1] for e in self.train})
+        # Training labels: the pids that occur in train, relabelled 0 .. num_train_pids - 1 (in global pid
+        # order), so the classifier has one output per train identity and none for test-only pids (e.g. the
+        # Animal_Pose test photos). Test samples keep their global pids: they are never classified.
+        # train_label2pid[label] = global pid, so pid2name[train_label2pid[label]] still names a train label.
+        self.train_label2pid = sorted({e[1] for e in self.train})
+        pid2label = {pid: label for label, pid in enumerate(self.train_label2pid)}
+        self.train = [(img, pid2label[pid], *rest) for img, pid, *rest in self.train]
+        self.num_train_pids = len(self.train_label2pid)
         self.num_train_clothes = 1
         self.num_test_imgs = len(self.test)
         self.pid2clothes = None

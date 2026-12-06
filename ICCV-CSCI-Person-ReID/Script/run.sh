@@ -63,8 +63,14 @@ CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_pe
     MODEL.NAME $MODEL \
     OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED 
         
-     
-
+        
+WT=Dump/Dv3-Parts-1244/dinov3_l_parts_best.pth
+CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+    train.py --eval --resume --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+    AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN \
+    MODEL.NAME $MODEL \
+    TEST.WEIGHT $WT OUTPUT_DIR $NAME-$SEED/eval SOLVER.SEED $SEED TEST.MODE True 
+    
 
 
 

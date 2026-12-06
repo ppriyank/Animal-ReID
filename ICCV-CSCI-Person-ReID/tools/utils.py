@@ -5,6 +5,7 @@ import errno
 import json
 import os.path as osp
 import torch
+import torch.nn.functional as F
 import random
 import logging
 import numpy as np
@@ -221,11 +222,13 @@ def create_g_blur(img_hr, g_blur):
 
 
 
-def overlay_heatmap(img, heatmap, part_mask, alpha=0.6, PART_COLORS=None):
+def overlay_heatmap(img, heatmap, part_mask, alpha=0.6, PART_COLORS=None, img_opacity=1.0, gamma=1.0):
     """Blend part heatmaps onto images.
 
     img: (3,H,W) or (B,3,H,W); heatmap: (P,H,W) or (B,P,H,W);
     part_mask: (P,) or (B,P), nonzero = part visible. Returns same batch shape as img.
+    img_opacity: <1 dims the RGB image (fades to black) so the heatmap stands out.
+    gamma: <1 boosts weak heatmap activations (hm ** gamma), making patches more intense.
     """
     def minmax(x):  # per channel
         lo = x.amin((-2, -1), keepdim=True)
@@ -236,8 +239,8 @@ def overlay_heatmap(img, heatmap, part_mask, alpha=0.6, PART_COLORS=None):
     if unbatched:
         img, heatmap, part_mask = img[None], heatmap[None], part_mask[None]
 
-    out = minmax(img.detach().float().cpu())                    # B,3,H,W
-    hm = minmax(heatmap.detach().float().cpu())                 # B,P,H,W
+    out = minmax(img.detach().float().cpu()) * img_opacity      # B,3,H,W
+    hm = minmax(heatmap.detach().float().cpu()) ** gamma        # B,P,H,W
     mask = (part_mask.detach().cpu() != 0).float()              # B,P
     P = hm.shape[1]
     if not PART_COLORS:  # default: evenly spaced hues, one per heatmap channel
@@ -252,3 +255,13 @@ def overlay_heatmap(img, heatmap, part_mask, alpha=0.6, PART_COLORS=None):
     return out[0] if unbatched else out
 
         
+
+def _dump_heatmaps(imgs, atten, heatmap, part_mask, path, n=8, alpha=1.0, img_opacity=0.4, gamma=0.5):
+    # rows: ground-truth heatmaps over the image, then the part attention (upsampled) over the image
+    imgs, atten, heatmap, part_mask = imgs[:n].float(), atten[:n].float(), heatmap[:n].float(), part_mask[:n]
+    up = F.interpolate(atten, size=imgs.shape[-2:], mode="bilinear", align_corners=False)
+    gt = overlay_heatmap(imgs, heatmap, part_mask, alpha=alpha, img_opacity=img_opacity, gamma=gamma)
+    pred = overlay_heatmap(imgs, up, part_mask, alpha=alpha, img_opacity=img_opacity, gamma=gamma)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    save_image(torch.cat([gt, pred], 0), path, nrow=len(imgs))
+

@@ -187,8 +187,9 @@ def check_raw(splits_rows, name, root):
         print(f"[ok] Animal_Parts/AnimalWeb: {len(files)} raw files = {len(photos)} photos; "
               f"{len(mixed)} mixed-species photos excluded ({sum(map(len, mixed))} files)")
     elif name == "Animal_Pose":
-        # verify.py's keys hold every (image, bbox) annotation with a visible keypoint; byte-identical
-        # copies of a photo are one sample holding every copy's annotations
+        # verify.py's keys hold every (image, bbox) annotation with a visible keypoint. An Animal_Pose id is
+        # the file path, so byte-identical copies under several names are labelled as different animals:
+        # split.py (merge_photos) drops such photos whole, and so must the expected set
         raw_fn, keys, _ = V._animal_pose_lookup(ds)
         per_img = defaultdict(list)
         for img, bbox in keys:
@@ -199,12 +200,19 @@ def check_raw(splits_rows, name, root):
         photos = defaultdict(list)
         for f in imgs:
             photos[digests[f]].append(f)
+        copies = [g for g in photos.values() if len(g) > 1]
+        n_empty = 0
         for g in photos.values():
-            exp = {p: [pt for f in g for k in per_img[f] for pt in visible(k, i)] for p, i in ids.items()}
+            if len(g) > 1:  # stored under several file names: dropped by the split
+                continue
+            exp = {p: [pt for k in per_img[g[0]] for pt in visible(k, i)] for p, i in ids.items()}
             if any(exp.values()):  # the build drops photos with no visible point in any part
-                expected[f"Animal_Pose/{min(g)}"] = exp
-        print(f"[ok] Animal_Parts/Animal_Pose: {len(imgs)} raw images with a visible keypoint = {len(photos)} photos, "
-              f"{len(photos) - len(expected)} without a point in any part")
+                expected[f"Animal_Pose/{g[0]}"] = exp
+            else:
+                n_empty += 1
+        print(f"[ok] Animal_Parts/Animal_Pose: {len(imgs)} raw images with a visible keypoint = {len(photos)} photos; "
+              f"{len(copies)} photos stored under several file names excluded ({sum(map(len, copies))} files), "
+              f"{n_empty} without a point in any part")
     elif name == "DogFLW":
         # byte-identical copies: same breed -> one sample (train copy first, then by path) with every
         # copy's points; two breeds -> dropped

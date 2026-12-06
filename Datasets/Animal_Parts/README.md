@@ -59,7 +59,9 @@ Each part is a list of shapes, with coordinates in original-image pixels:
 `Animal_Parts(root, datasets=None)` (root = the raw data root) gives `self.train` / `self.test` as
 `(abs image path, pid, cam_id, clothes_id=0, {part: [(kind, animal, (n, 2) float32 array), ...]})`.
 It also provides `self.pid2name` and `self.pid_ranges`. `datasets=["DogFLW"]` loads a subset; pids keep
-their global values.
+their global values in `self.test`. `self.train` holds training labels instead: only the pids seen in train,
+relabelled `0 … num_train_pids − 1`, so test-only pids get no classifier output
+(`self.train_label2pid[label]` gives the global pid back).
 
 Grouping of the csv columns (`Animal_Parts.PART_GROUPS`, one shape per column and animal):
 
@@ -192,10 +194,8 @@ polygon). This is the same approach as `VIZ_BODY_PARTS/utils.py`.
 
 ## Verification
 
-**Known failure (by design):** `verify_animal_parts.py`'s raw-label check still expects the 13 duplicate
-Animal-Pose photos (fix 4) to be merged, so it stops with `Animal_Pose: 13 raw-labelled images missing`.
-Run it with `--datasets AnimalWeb,DogFLW,CUB-200-2011` to see the others. Every other check passes,
-including the raw-label check on the 4,577 kept Animal-Pose photos once those 27 files are excluded.
+`verify_animal_parts.py` passes on all four datasets. Its raw-label check leaves out the 13 Animal-Pose
+photos stored under several file names (fix 4, 27 files), as the split does, and checks the other 4,577.
 `Datasets/verify.py` checks the split csvs themselves and passes on all four
 (`python Datasets/verify.py --datasets AnimalWeb,Animal_Pose,DogFLW,CUB-200-2011 --verify-decode`). It
 rebuilds the expected photos from the raw labels on its own (md5 grouping, dropped photos, copy order,
@@ -215,6 +215,7 @@ It also runs checks specific to Animal_Parts:
 - **Splits:** they match their source (VOC / `part2`, the DogFLW folders, `train_test_split.txt`).
 - **Raw labels:** every sample's points equal the raw labels. Raw files are read with `verify.py`'s own
   readers, merged copies are compared as the union of their points, and coordinates must agree to 0.01 px.
+  Animal-Pose photos stored under several file names are expected to be absent (fix 4).
 - **pids and cam_ids:** pid blocks are contiguous and agree with `pid2name`, every pid has a sample, and
   `cam_id`s are unique.
 
