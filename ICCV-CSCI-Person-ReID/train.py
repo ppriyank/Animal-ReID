@@ -189,6 +189,12 @@ def add_additional_attributes(cfg, args):
 
     if cfg.ANIMAL_MODE:
         kwargs['threshold_drop'] = 15    
+    if cfg.TRAIN_step_FN:
+        import processor.train_fn as train_fn_module
+        step_fn = getattr(train_fn_module, cfg.TRAIN_step_FN, None)
+        if step_fn is None:
+            raise ValueError(f"TRAIN_step_FN='{cfg.TRAIN_step_FN}' not found in processor.train_fn")
+        kwargs['TRAIN_step_FN'] = step_fn
     return TRAIN_FN, kwargs
 
 
@@ -251,7 +257,7 @@ if __name__ == '__main__':
     if cfg.ANALYSIS_STATS:
         compute_all_stats(model, trainloader, optimizer, args.local_rank, loss_func)
         quit() 
-        
+
     if 'prcc' in cfg.DATA.DATASET:
         TRAIN_FN(
             cfg, model, center_criterion,

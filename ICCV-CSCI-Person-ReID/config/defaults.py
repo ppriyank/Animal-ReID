@@ -248,3 +248,5 @@ _C.AUX_DUMP = None
 _C.ANIMAL_MODE = None
 _C.DATA.TIGHT_CROP = None
 _C.MODEL.LORA = None
+_C.DATA.PARTS = ["Eyes", "Mouth", "Mouth", "Ear", "Tail", "Legs", "Wings"]
+_C.TRAIN_step_FN = None

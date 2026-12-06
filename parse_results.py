@@ -20,8 +20,8 @@ Re-run any time new logs appear:
     python parse_results.py --log_dir ../../TransReID/ucf_output --eval_only   # TransReID test runs
     python parse_results.py --log_dir ucf_output/Done other/Done  # several dirs, one table
 
-Existing works (baselines such as TransReID) are read from --existing_dir (default: ../TransReID/ucf_output,
--EVAL logs only). They are listed under SOTA, above the separator, and are not ranked.
+Existing works (baselines such as TransReID) are read from --existing_dir (default: ../TransReID/ucf_output).
+As in log_dir, an -EVAL log is preferred; otherwise the training log is used. They are listed above the separator and ranked/coloured together with the new models.
 """
 import argparse
 import csv
@@ -43,18 +43,21 @@ RE_EVAL = re.compile(r"==> EVAL: Rank-1")
 EVAL_SUFFIX = "-EVAL"  # <DATASET>_<MODEL>-EVAL.txt = test-mode run of <MODEL>
 
 # Published SOTA per dataset, values in SOTA_METRICS order. Shown as the first row, not ranked.
-SOTA_METRICS = ["mAP", "top1", "mINP"]
-SOTA = {
-    "iPanda-50": [44.5, 93.1, 12.5],
-    "Elephant": [30.4, 58.0, 9.3],
-    "SealID_full": [51.5, 87.4, 14.4],
-    "GZCD": [16.8, 27.4, 7.7],
-    "Shark-Whale": [24.3, 68.4, 5.6],
-    "Amur-Tigers": [66.3, 98.5, 33.4],
-    "Pigeons": [73.8, 99.1, 19.8],
-    "Giraffe": [49.1, 47.8, 40.2],
-}
-SOTA_ROW = "SOTA"
+# SOTA_METRICS = ["mAP", "top1", "mINP"]
+# SOTA = {
+#     "iPanda-50": [44.5, 93.1, 12.5],
+#     "Elephant": [30.4, 58.0, 9.3],
+#     "SealID_full": [51.5, 87.4, 14.4],
+#     "GZCD": [16.8, 27.4, 7.7],
+#     "Shark-Whale": [24.3, 68.4, 5.6],
+#     "Amur-Tigers": [66.3, 98.5, 33.4],
+#     "Pigeons": [73.8, 99.1, 19.8],
+#     "Giraffe": [49.1, 47.8, 40.2],
+# }
+# SOTA_ROW = "SOTA"
+SOTA_METRICS = None 
+SOTA  =  {}
+SOTA_ROW = None 
 AVG = "Avg"        # extra column group: mean of each metric over the datasets a model has
 PARTIAL = "†"      # marks an Avg computed over fewer than all datasets (not ranked)
 
@@ -116,9 +119,9 @@ def main():
                     help=f"only use test-mode logs named <DATASET>_<MODEL>{EVAL_SUFFIX}.txt")
     ap.add_argument("--existing_dir", nargs="*",
                     default=[os.path.join(here, "..", "..", "TransReID", "ucf_output")],
-                    help=f"log folders of existing works, shown under SOTA and not ranked; only "
-                         f"{EVAL_SUFFIX} logs are used (default: ../TransReID/ucf_output; "
-                         f"pass the flag with no folder to disable)")
+                    help=f"log folders of existing works, shown above the separator and ranked with the rest; "
+                         f"{EVAL_SUFFIX} logs are preferred, training logs used otherwise "
+                         f"(default: ../TransReID/ucf_output; pass the flag with no folder to disable)")
     ap.add_argument("--csv", nargs="?", const="", default=None,
                     help="write CSV (optional path, default: <log_dir>/../results_table.csv)")
     ap.add_argument("--md", nargs="?", const="", default=None,
@@ -189,7 +192,7 @@ def main():
             table[(name, ds)] = (res, tag)
 
     table, models, refs = {}, [], []
-    add_rows(collect(args.existing_dir, eval_only=True), table, refs)
+    add_rows(collect(args.existing_dir, eval_only=False), table, refs)
     add_rows(collect(args.log_dir, args.eval_only), table, models)
     models = [m for m in models if m not in refs]  # a name used by an existing work stays a reference row
     refs_set = set(refs)
@@ -240,7 +243,7 @@ def main():
     for d in COLS:
         for m in METRICS:
             vals = sorted({round(val(mo, d, m), 1) for mo in models
-                           if mo not in refs_set and val(mo, d, m) is not None
+                           if val(mo, d, m) is not None
                            and not (d == AVG and mo in partial)}, reverse=True)
             for r, v in enumerate(vals[:2], 1):
                 rank[(d, m, v)] = r
@@ -276,7 +279,7 @@ def main():
             if res is None or m not in res:
                 return "-".rjust(mw[i] - tw - 2).ljust(mw[i])
             txt = f"{res[m]:.1f}"
-            r = None if model in refs_set else rank.get((d, m, round(res[m], 1)))
+            r = rank.get((d, m, round(res[m], 1)))
             if d == AVG and model in partial:
                 r = None
             t = f" {tag}" if last and tag != "T" and not args.no_tag else ""
@@ -335,9 +338,6 @@ def main():
                         row.append("-")
                         continue
                     txt = f"{res[m]:.1f}"
-                    if model in refs_set:
-                        row.append(f"*{txt}*")
-                        continue
                     r = rank.get((d, m, round(res[m], 1)))
                     if d == AVG and model in partial:
                         r, txt = None, txt + PARTIAL
@@ -373,35 +373,17 @@ if __name__ == "__main__":
 
 
 
-# cd ~/Animal-ReID/ICCV-CSCI-Person-ReID/
+# cd ~/Animal-ReID/
+# python parse_results.py --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=4
+
+
 # python Script/parse_results.py --log_dir=ucf_output/Done/ --col_width=6
 # python Script/parse_results.py --log_dir ucf_output/Done/ --existing_dir ../TransReID/ucf_output/ <other>/ucf_output/ --col_width=6
 # python Script/parse_results.py --log_dir ucf_output/Done/ --existing_dir ../TransReID/ucf_output/ --col_width=6
 
-# python parse_results.py --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir /TransReID/ucf_output/ AdaFreq/ucf_output/ RotTrans/ucf_output/ --col_width=4
 
 
 
 
-# dataset=Amur Tigers  train_ids=68  val_ids=7  test_ids=32  train_imgs=1307  val_imgs=107  test_imgs=473  missing_files=0
-#   Animal_Pose: 27 of 4605 files share their bytes with another file; kept on one side
-# dataset=Animal_Pose  train_ids=3223  test_ids=1382  train_imgs=4205  test_imgs=1869  missing_files=0
-#     species=cat  train_ids=926  test_ids=398  train_imgs=1024  test_imgs=441  train_frac=0.699
-#     species=cow  train_ids=375  test_ids=159  train_imgs=585  test_imgs=254  train_frac=0.702
-#     species=dog  train_ids=1069  test_ids=460  train_imgs=1243  test_imgs=526  train_frac=0.699
-#     species=horse  train_ids=506  test_ids=216  train_imgs=658  test_imgs=301  train_frac=0.701
-#     species=sheep  train_ids=388  test_ids=166  train_imgs=695  test_imgs=347  train_frac=0.7
-#   AnimalWeb: 5956 of 22451 files share their bytes with another file; kept on one side
-# dataset=AnimalWeb  train_ids=15717  test_ids=6734  train_imgs=15717  test_imgs=6734  missing_files=0
-#     350 species, train_frac 0.5 (kingpenguin) to 1.0 (beatingmongoose), target 0.7; full table in Datasets/AnimalWeb/species.csv
-#   CUB-200-2011: 2 of 11788 files share their bytes with another file; kept on one side
-# dataset=CUB-200-2011  train_ids=200  test_ids=200  train_imgs=8252  test_imgs=3536  missing_files=0
-#   DogFLW: 12 of 4335 files share their bytes with another file; kept on one side
-# dataset=DogFLW  train_ids=120  test_ids=120  train_imgs=3034  test_imgs=1301  missing_files=0
-# dataset=GZCD  train_ids=400  val_ids=41  test_ids=189  train_imgs=4288  val_imgs=335  test_imgs=1314  missing_files=0
-# dataset=iPanda-50  train_ids=32  val_ids=3  test_ids=15  train_imgs=3957  val_imgs=360  test_imgs=2557  missing_files=0
-# dataset=Pigeons  train_ids=37  val_ids=4  test_ids=17  train_imgs=7872  val_imgs=1128  test_imgs=3671  missing_files=0
-#   Petface_dog: 9480 of 275068 files share their bytes with another file; kept on one side
-# dataset=Petface_dog  train_ids=45116  val_ids=5013  test_ids=21484  train_imgs=173207  val_imgs=19329  test_imgs=82532  missing_files=0
-# dataset=SealID_full  train_ids=36  val_ids=4  test_ids=17  train_imgs=1236  val_imgs=254  test_imgs=590  missing_files=0
-# dataset=whaleshark.coco  train_ids=342  val_ids=38  test_ids=163  train_imgs=5209  val_imgs=564  test_imgs=1920  missing_files=0
+
+

@@ -34,43 +34,37 @@ CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_pe
     MODEL.NAME 'dinov3_l_cloth' \
     OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED 
     
-########## Dino 
+########## Dino + LoRA 
 SEED=1244
 CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
     train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
     MODEL.NAME 'dinov3_l_cloth' MODEL.LORA True \
     OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED 
 
-    
-    
+########## CSCI 
+MODEL=eva02_img_extra_token
+NAME_TAG=CSCI
+COLOR=44
+SEED=1244
+CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+    train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET MODEL.NAME $MODEL MODEL.DIST_TRAIN True ANIMAL_MODE True \
+    TRAIN.COLOR_ADV True DATA.DATASET_FIX 'color_adv' TRAIN.COLOR_PROFILE $COLOR SOLVER.SEED $SEED \
+    OUTPUT_DIR $NAME SOLVER.LOG_PERIOD $LOG 
+
+
+########## Dino + Animal Parts (Pre-training)
+DATASET=Animal_Parts
+SEED=1244
+MODEL=dinov3_l_parts
+TRAIN_step_FN=train_w_parts
+CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+    train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+    AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN \
+    MODEL.NAME $MODEL \
+    OUTPUT_DIR $DATASET"_ONLY_IMG" SOLVER.SEED $SEED 
+        
      
 
-# MODEL.NAME 'eva02_img_extra_token' \    
-# MODEL.UNIFIED_DIST True
-    
-########## EVAL
-WT=Weights/eva02_l_cloth_best.pth
-COLOR=44
-CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-    train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-    DATA.TEST_BATCH 10 \
-    TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True \
-    MODEL.NAME 'eva02_img_extra_token' TRAIN.COLOR_PROFILE $COLOR  
-# EVA-attribure: Results ---------------------------------------------------
-# EVA-attribure: top1:75.4%       |       top5:89.3%      |       top10:94.4%     |       top20:97.1%
-# EVA-attribure: mAP:26.6%
-# EVA-attribure: mINP: 8.2%
-# EVA-attribure: -----------------------------------------------------------
-# 51.5 87.4 14.4
- 
- 
- 
- 
- 
- 
-
-
-rsync -r /data/priyank/synthetic/Animals/* ucf0:/home/c3-0/datasets/Animals_ReID/
 
 
 
@@ -86,12 +80,14 @@ rsync -r /data/priyank/synthetic/Animals/* ucf0:/home/c3-0/datasets/Animals_ReID
 
 
 
-# #### COLOR
-SEED=1234
-CUDA_VISIBLE_DEVICES=1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-    train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET MODEL.NAME 'eva02_img_extra_token' \
-    TRAIN.COLOR_ADV True DATA.DATASET_FIX 'color_adv' TRAIN.COLOR_PROFILE $COLOR SOLVER.SEED $SEED \
-    OUTPUT_DIR $DATASET+"_Co-$COLOR" >> outputs/"$DATASET"-CO-$COLOR-UCF2-RUN-$SEED-FINAL.txt
+
+
+
+
+
+
+
+
 
 
 

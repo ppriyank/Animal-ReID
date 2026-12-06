@@ -1,24 +1,36 @@
-"""Identity-disjoint 70/30 train/test splits for the animal datasets under ROOT.
+"""Identity-disjoint 70/30 train/test splits for the ReID datasets under ROOT (image splits for the
+keypoint datasets, see below).
 
 70% of the identities go to train and 30% to test, with no identity in both.
 In datasets with several species, the split is made per species so that each
 species keeps the same 70/30 ratio.
 
 Output:  ROOT/splits/<dataset>/{train,test}.csv (+ val.csv for VAL_DATASETS: 9:1 of train)  and  ROOT/splits/summary.csv
+         (keypoint datasets: ROOT/splits/Animal_Parts/<dataset>/, see KEYPOINT_SUBDIR)
          (+ species.csv for datasets with several species: per-species ids, images and train_frac)
 CSV columns: image (path relative to the dataset folder), id, species, bbox (x,y,w,h or empty)
-Keypoint datasets (Animal_Pose, AnimalWeb, CUB-200-2011, DogFLW) add one column per PART_GROUPS
-group of the matching Parts_Viz/<dataset>.py, holding "x,y,v;x,y,v;..." in the group's point
-order (v = visibility, 0 = not annotated).
 
-Keypoints Dataset: 
-    Animal_Pose     the image (no individual ids): one row per animal, but all animals of an image
-                    go to the same split; animals with no visible keypoint are dropped
-    AnimalWeb       no identity split: images are split 70/30 within each species
-    CUB-200-2011    no identity split: images are split 70/30 (id column = bird class)
-    DogFLW          no identity split: images are split 70/30 (id column = dog breed, the ImageNet
-                    synset in the file name); the dataset's own train and test are pooled
-  
+Keypoint datasets (KEYPOINT_DATASETS: Animal_Pose, AnimalWeb, CUB-200-2011, DogFLW) are split by
+IMAGE, one row per photo, with the dataset's official train/test split where there is one, else a
+seeded 80:20 split within each species (KEYPOINT_TRAIN_FRAC). They add one column per PART_GROUPS
+group of the matching VIZ_BODY_PARTS/<dataset>.py, holding "x,y,v;x,y,v;..." in the group's point
+order (v = visibility, 0 = not annotated). A photo with several annotated animals holds them all in
+one row: species, bbox and every part column carry one entry per animal, joined by "|" (ANIMAL_SEP),
+in the same animal order.
+
+    Animal_Pose     id = the image (no individual ids). All animals of an image are one row. No
+                    official split: VOC images -> train, animalpose_image_part2 -> test (the MMPose
+                    convention, ~79:21). Dropped: animals with no visible keypoint; images left with
+                    no visible keypoint outside the throat / withers (4); photos stored under
+                    several file names, i.e. labelled as different animals (13 photos, 27 files)
+    AnimalWeb       id = the first copy's file stem, species from the file name. One .jpg copy per
+                    annotated face: copies with the same bytes are one photo. No official split:
+                    80:20 within each species. Dropped: photos labelled as two species (44)
+    CUB-200-2011    id = bird class; official train_test_split.txt
+    DogFLW          id = dog breed (the ImageNet synset in the file name); official train/ and test/
+                    folders. Same-breed copies of a photo are merged (train copy first); photos
+                    labelled as two breeds are dropped (3)
+
 
 Identity used per dataset:
   Amur Tigers      tiger id from reid_list_train.csv (the test list has no ids, so it is skipped)
@@ -32,10 +44,10 @@ Identity used per dataset:
   SealID_full      seal class_id (full images only; the patches are not used)
   whaleshark.coco  annotation "name"
 
-Byte-identical files (DEDUP_DATASETS): AnimalWeb stores one copy of a photo per annotated face,
-PetFace has the same photo re-posted under new dog ids, and DogFLW / CUB / Animal_Pose hold a few
-copies under different names. Records whose image files have the same md5 are kept on one side,
-like the animals of one image, so no photo lands in two splits.
+Byte-identical files (DEDUP_DATASETS): PetFace has the same photo re-posted under new dog ids, and
+CUB holds a copy under a second name. Records whose image files have the same md5 are kept on one
+side, like the animals of one image, so no photo lands in two splits. The other keypoint datasets
+merge or drop such copies instead (MERGE_BY_PHOTO).
 """
 import argparse
 import csv
@@ -48,9 +60,9 @@ import random
 import sys
 from collections import Counter, defaultdict
 
-# Landmark_points / PART_GROUPS come from the Parts_Viz scripts so the splits stay in sync with them
-_PARTS_VIZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Parts_Viz")
-sys.path.insert(0, _PARTS_VIZ)  # the Parts_Viz scripts import their sibling utils.py
+# Landmark_points / PART_GROUPS come from the VIZ_BODY_PARTS scripts so the splits stay in sync with them
+_PARTS_VIZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VIZ_BODY_PARTS")
+sys.path.insert(0, _PARTS_VIZ)  # the VIZ_BODY_PARTS scripts import their sibling utils.py
 
 
 def _load_parts(fname):
@@ -159,11 +171,18 @@ def animal_pose_path(index, name, species):
     return same[0] if len(same) == 1 else None
 
 
+# Animal_Pose keypoints that mark no body part on their own (throat, withers): an image whose only
+# visible keypoints are these has nothing to localise, and is dropped with the unlabelled ones
+ANIMAL_POSE_NECK_IDS = (18, 19)
+
+
 def animal_pose(d):
+    """One record per annotated animal (merged into one row per image by merge_photos).
+    split = the MMPose convention: VOC -> train, animalpose_image_part2 -> test."""
     data = json.load(open(os.path.join(d, "keypoints.json")))
     cats = {c["id"]: c["name"] for c in data["categories"]}
     index = animal_pose_index(d)
-    out, ambiguous = [], 0
+    out, ambiguous, labelled = [], 0, set()
     for a in data["annotations"]:
         name = data["images"][str(a["image_id"])]
         sp = cats[a["category_id"]]
@@ -171,18 +190,30 @@ def animal_pose(d):
         if path is None:
             ambiguous += len(index.get(name, [])) > 1
             continue
+        labelled.add(path)
         if not any(k[2] > 0 for k in a["keypoints"]):  # boxed but never labelled
             continue
         # id = the image (path without extension), so equal file names in two folders stay distinct
         r = rec(path, os.path.splitext(path)[0], sp, xyxy_to_xywh(a["bbox"]))  # json bbox is x0, y0, x1, y1
-        out.append(add_parts(r, a["keypoints"], _ap))
+        r = add_parts(r, a["keypoints"], _ap)
+        r["split"] = "test" if path.startswith("animalpose_image_part2/") else "train"
+        r["_part_pt"] = any(k[2] > 0 for i, k in enumerate(a["keypoints"], 1) if i not in ANIMAL_POSE_NECK_IDS)
+        out.append(r)
     if ambiguous:
         print(f"  Animal_Pose: skipped {ambiguous} annotations whose file name matches several folders")
-    return out
+    # an image is kept only if one of its animals has a visible keypoint outside the neck
+    keep = defaultdict(bool)
+    for r in out:
+        keep[r["image"]] |= r.pop("_part_pt")
+    n_kept = sum(keep.values())
+    print(f"  Animal_Pose: dropped {len(labelled) - n_kept} of {len(labelled)} images with no visible keypoint "
+          f"outside the throat / withers")
+    return [r for r in out if keep[r["image"]]]
 
 
 def animal_web(d):
-    """One record per image with all 9 landmarks; id is the image itself (no identity split)."""
+    """One record per annotated face (one .pts per .jpg copy) with all 9 landmarks; id = the file stem.
+    Copies of one photo are merged by merge_photos. No official split (split = None)."""
     sub = "animal_dataset_v1_clean_check"
     out = []
     for f in sorted(os.listdir(os.path.join(d, sub))):
@@ -195,26 +226,33 @@ def animal_web(d):
         x0, y0 = kpts.min(0)
         x1, y1 = kpts.max(0)
         r = rec(f"{sub}/{f}", f[:-4], f.rsplit("_", 1)[0], [x0, y0, x1 - x0, y1 - y0])
-        out.append(add_parts(r, kpts, _aw))
+        r = add_parts(r, kpts, _aw)
+        r["split"] = None
+        out.append(r)
     return out
 
 
 def cub(d):
+    """One record per image; split = the official train_test_split.txt."""
     base = os.path.join(d, "CUB_200_2011")
     table = lambda n: [l.split() for l in open(os.path.join(base, n)) if l.strip()]
     bboxes = {r[0]: list(map(float, r[1:])) for r in table("bounding_boxes.txt")}  # x, y, w, h
+    is_train = {i: f == "1" for i, f in table("train_test_split.txt")}
     parts = defaultdict(lambda: [[0.0, 0.0, 0] for _ in _cub.Landmark_points])
     for img_id, pid, x, y, v in table("parts/part_locs.txt"):
         parts[img_id][int(pid) - 1] = [float(x), float(y), int(v)]
     out = []
     for img_id, path in table("images.txt"):
         r = rec(f"CUB_200_2011/images/{path}", path.split("/")[0], "bird", bboxes[img_id])
-        out.append(add_parts(r, parts[img_id], _cub))
+        r = add_parts(r, parts[img_id], _cub)
+        r["split"] = "train" if is_train[img_id] else "test"
+        out.append(r)
     return out
 
 
 def dogflw(d):
-    """Images with a labels/<stem>.json (46 landmarks + face bbox); train and test pooled."""
+    """Images with a labels/<stem>.json (46 landmarks + face bbox); split = the official train/ and
+    test/ folder. Copies of one photo are merged or dropped by merge_photos."""
     out = []
     for s in ("train", "test"):
         for f in sorted(os.listdir(os.path.join(d, s, "images"))):
@@ -223,8 +261,45 @@ def dogflw(d):
                 continue
             j = json.load(open(lbl))
             r = rec(f"{s}/images/{f}", f.split("_")[0], "dog", xyxy_to_xywh(j["bounding_boxes"]))
-            out.append(add_parts(r, j["landmarks"], _dog))
+            r = add_parts(r, j["landmarks"], _dog)
+            r["split"] = s
+            out.append(r)
     return out
+
+
+ANIMAL_SEP = "|"  # joins the per-animal entries of species, bbox and the part columns in one row
+
+
+def merge_photos(records, key, conflict, name):
+    """One row per photo. Records are grouped by the md5 of their image file (key: path -> md5), so
+    several animals of one image and byte-identical copies under other names are one photo.
+    A photo whose records disagree on `conflict` (the column the pid comes from) is labelled as
+    different animals and dropped whole. Otherwise the first record (the train copy first, then by
+    path) gives image, id and split, and species, bbox and the part columns hold one entry per
+    record joined by ANIMAL_SEP, in that order."""
+    photos = defaultdict(list)
+    for r in records:
+        photos[key[r["image"]]].append(r)
+    rows, n_conflict, n_conflict_files, n_copies = [], 0, 0, 0
+    for recs in photos.values():
+        recs = sorted(recs, key=lambda r: (r["split"] != "train", r["image"]))
+        if len({r[conflict] for r in recs}) > 1:
+            n_conflict += 1
+            n_conflict_files += len({r["image"] for r in recs})
+            continue
+        n_copies += len({r["image"] for r in recs}) - 1
+        row = dict(recs[0])
+        for col in [c for c in row if c not in ("image", "id", "split")]:
+            row[col] = ANIMAL_SEP.join(r[col] for r in recs)
+        rows.append(row)
+    print(f"  {name}: {len(records)} animals -> {len(rows)} photos; merged {n_copies} same-label copies, "
+          f"dropped {n_conflict} photos labelled as different animals ({n_conflict_files} files)")
+    return sorted(rows, key=lambda r: r["image"])
+
+
+def head(value):
+    """First animal's entry of a merged column (the species a photo's pid is named after)."""
+    return value.split(ANIMAL_SEP)[0]
 
 
 def gzcd(d):
@@ -442,13 +517,21 @@ VAL_DATASETS = {"Petface_dog", "iPanda-50", "Amur Tigers", "SealID_full", "GZCD"
 VAL_TRAIN_FRAC = 0.9
 
 # datasets with byte-identical files under different names: those files are linked (see content_keys)
-DEDUP_DATASETS = {"AnimalWeb", "Animal_Pose", "CUB-200-2011", "DogFLW", "Petface_dog"}
+DEDUP_DATASETS = {"CUB-200-2011", "Petface_dog"}
+
+# keypoint datasets: split by image, one row per photo (see the module docstring)
+KEYPOINT_DATASETS = {"Animal_Pose", "AnimalWeb", "CUB-200-2011", "DogFLW"}
+KEYPOINT_SUBDIR = "Animal_Parts"  # their csvs go to <out>/Animal_Parts/<dataset>/
+KEYPOINT_TRAIN_FRAC = 0.8  # per species, for a keypoint dataset without an official split
+# keypoint datasets whose records are merged into one row per photo (merge_photos), with the column
+# that names the animal: a photo whose records disagree on it is labelled as different animals
+MERGE_BY_PHOTO = {"Animal_Pose": "id", "AnimalWeb": "species", "DogFLW": "id"}
 
 # (output name, dataset folder, loader, split by image instead of by identity)
 DATASETS = [
     ("Amur Tigers", "Amur Tigers", amur_tigers, False),
-    ("Animal_Pose", "Animal_Pose", animal_pose, False),
-    ("AnimalWeb", "AnimalWeb", animal_web, False),  # id is the image itself, so this is per image too
+    ("Animal_Pose", "Animal_Pose", animal_pose, True),   # keypoint datasets: always by image,
+    ("AnimalWeb", "AnimalWeb", animal_web, True),        # see KEYPOINT_DATASETS
     ("CUB-200-2011", "CUB-200-2011", cub, True),
     ("DogFLW", "DogFLW", dogflw, True),
     ("GZCD", "GZCD", gzcd, False),
@@ -473,16 +556,16 @@ def species_rows(parts, by_image):
     """Per species: ids and images in each split, and train_frac = the share of that species'
     split unit (images when split by image, else identities) on the train side, val included since
     val is carved out of train; compare it with --frac. [] for a single-species dataset."""
-    species = sorted({r["species"] for rows in parts.values() for r in rows})
+    species = sorted({head(r["species"]) for rows in parts.values() for r in rows})
     if len(species) < 2:
         return []
     out = []
     for sp in species:
         row = {"species": sp}
         for s, rows in parts.items():
-            row[f"{s}_ids"] = len({r["id"] for r in rows if r["species"] == sp})
+            row[f"{s}_ids"] = len({r["id"] for r in rows if head(r["species"]) == sp})
         for s, rows in parts.items():
-            row[f"{s}_imgs"] = sum(r["species"] == sp for r in rows)
+            row[f"{s}_imgs"] = sum(head(r["species"]) == sp for r in rows)
         unit = "imgs" if by_image else "ids"
         total = sum(row[f"{s}_{unit}"] for s in parts)
         row["train_frac"] = round((total - row[f"test_{unit}"]) / total, 3) if total else ""
@@ -506,11 +589,18 @@ def report_species(path, name, rows, frac):
               f"{hi['train_frac']} ({hi['species']}), target {frac}; full table in {path}")
 
 
+def dataset_dir(out_root, name):
+    """Output folder of a dataset: keypoint datasets go under <out_root>/KEYPOINT_SUBDIR/."""
+    if name in KEYPOINT_DATASETS:
+        return os.path.join(out_root, KEYPOINT_SUBDIR, name)
+    return os.path.join(out_root, name)
+
+
 def summary_from_disk(out_root, name, old_row):
     """Summary row for a dataset --only left alone, counted from its split csvs on disk so it cannot
     drift from them. missing_files needs the raw data, so it comes from the old row (empty if none).
     None when the dataset has no train/test csvs."""
-    d = os.path.join(out_root, name)
+    d = dataset_dir(out_root, name)
     parts = {}
     for s in ("train", "val", "test"):
         f = os.path.join(d, f"{s}.csv")
@@ -520,6 +610,46 @@ def summary_from_disk(out_root, name, old_row):
     if "train" not in parts or "test" not in parts:
         return None
     return summary_row(name, parts, (old_row or {}).get("missing_files", ""))
+
+
+def split_keypoints(records, key, seed, name):
+    """{"train": rows, "test": rows} by image: the official split in each record's "split", or for a
+    dataset without one (split None) KEYPOINT_TRAIN_FRAC of the images of every species to train."""
+    official = {r["split"] is not None for r in records}
+    assert len(official) == 1, f"{name}: official split on some records only"
+    if official.pop():
+        train = [r for r in records if r["split"] == "train"]
+        test = [r for r in records if r["split"] == "test"]
+        assert len(train) + len(test) == len(records), f"{name}: split other than train / test"
+    else:
+        # head(): the species of a merged photo is its first animal's
+        idx = split_images([dict(r, species=head(r["species"])) for r in records], KEYPOINT_TRAIN_FRAC, seed)
+        train = [r for i, r in enumerate(records) if i in idx]
+        test = [r for i, r in enumerate(records) if i not in idx]
+    for r in records:
+        del r["split"]
+    assert not {r["image"] for r in train} & {r["image"] for r in test}, f"{name}: image in both splits"
+    assert not {key[r["image"]] for r in train} & {key[r["image"]] for r in test}, \
+        f"{name}: identical file in both splits"
+    return {"train": train, "test": test}
+
+
+def finish(out_root, name, parts, missing, by_image, frac, summary):
+    """Write dataset_dir(out_root, name)/{split}.csv and species.csv, add the summary row."""
+    d = dataset_dir(out_root, name)
+    os.makedirs(d, exist_ok=True)
+    for s, rows in parts.items():
+        write(os.path.join(d, f"{s}.csv"), rows)
+
+    row = summary_row(name, parts, missing)
+    summary.append(row)
+    print("  ".join(f"{k}={v}" for k, v in row.items()))
+    sp_path = os.path.join(d, "species.csv")
+    sp_rows = species_rows(parts, by_image)
+    if sp_rows:
+        report_species(sp_path, name, sp_rows, frac)
+    elif os.path.isfile(sp_path):  # now single-species: drop a stale table
+        os.remove(sp_path)
 
 
 def main():
@@ -552,6 +682,15 @@ def main():
             continue
         D = os.path.join(args.root, folder)
         records = loader(D)
+        if name in KEYPOINT_DATASETS:
+            records = [r for r in records if r is not None]
+            key = content_keys(D, records)
+            if name in MERGE_BY_PHOTO:
+                records = merge_photos(records, key, MERGE_BY_PHOTO[name], name)
+            parts = split_keypoints(records, key, args.seed, name)
+            missing = sum(not os.path.isfile(os.path.join(D, r["image"])) for r in records)
+            finish(out_root, name, parts, missing, True, KEYPOINT_TRAIN_FRAC, summary)
+            continue
         no_id = sum(r is None for r in records)
         records = [r for r in records if r is not None]
         if no_id:
@@ -569,19 +708,7 @@ def main():
             parts["train"], parts["val"] = split_two(train, VAL_TRAIN_FRAC, args.seed, by_image, name, key)
         parts["test"] = test
 
-        os.makedirs(os.path.join(out_root, name), exist_ok=True)
-        for s, rows in parts.items():
-            write(os.path.join(out_root, name, f"{s}.csv"), rows)
-
-        row = summary_row(name, parts, missing)
-        summary.append(row)
-        print("  ".join(f"{k}={v}" for k, v in row.items()))
-        sp_path = os.path.join(out_root, name, "species.csv")
-        sp_rows = species_rows(parts, by_image)
-        if sp_rows:
-            report_species(sp_path, name, sp_rows, args.frac)
-        elif os.path.isfile(sp_path):  # now single-species: drop a stale table
-            os.remove(sp_path)
+        finish(out_root, name, parts, missing, by_image, args.frac, summary)
 
     with open(summary_path, "w", newline="") as f:
         cols = ["dataset", "train_ids", "val_ids", "test_ids", "train_imgs", "val_imgs", "test_imgs", "missing_files"]
@@ -601,5 +728,6 @@ if __name__ == "__main__":
 # cd ~/Animal_ReID/
 # python Datasets/split.py --out Datasets/ 
 # python Datasets/split.py --out Datasets/ --only CUB-200-2011 DogFLW   # just these two
+# python Datasets/split.py --out Datasets/ --only Animal_Pose AnimalWeb CUB-200-2011 DogFLW   # keypoint datasets -> Datasets/Animal_Parts/<dataset>/
 
 

@@ -16,6 +16,17 @@ import pandas as pd
 
 ROOT = "/data/priyank/synthetic/Animals"
 DATASETS_ROOT = "Datasets"
+# split.py writes the keypoint datasets under Datasets/Animal_Parts/<dataset>/ (KEYPOINT_SUBDIR)
+KEYPOINT_DATASETS = {"AnimalWeb", "CUB-200-2011", "Animal_Pose", "DogFLW"}
+
+
+def split_dir(name: str) -> str:
+    """Folder holding a dataset's split csvs."""
+    if name in KEYPOINT_DATASETS:
+        return os.path.join(DATASETS_ROOT, "Animal_Parts", name)
+    return os.path.join(DATASETS_ROOT, name)
+
+
 IMG_EXTS = (".jpg", ".jpeg", ".png")
 
 # ReID datasets whose ids can repeat an image (several animals per photo); everywhere else an image is one row
@@ -369,9 +380,9 @@ def check_id_ratio(splits: Dict[str, pd.DataFrame], name: str,
         )
 
 def check_species_csv(splits: Dict[str, pd.DataFrame], name: str, by_image: bool) -> None:
-    """Datasets/<name>/species.csv (written by split.py when there are several species) matches
+    """split_dir(name)/species.csv (written by split.py when there are several species) matches
     the split csvs exactly; it is absent for a single-species dataset."""
-    path = os.path.join(DATASETS_ROOT, name, "species.csv")
+    path = os.path.join(split_dir(name), "species.csv")
     species = sorted(set().union(*(set(df["species"]) for df in splits.values())))
     if len(species) < 2:
         assert not os.path.isfile(path), f"{name}: species.csv exists for a single-species dataset"
@@ -427,7 +438,7 @@ def walk_images_relative(root_dir: str) -> Set[str]:
 
 
 def load_split_csv(dataset_name: str, split: str) -> Optional[pd.DataFrame]:
-    path = os.path.join(DATASETS_ROOT, dataset_name, f"{split}.csv")
+    path = os.path.join(split_dir(dataset_name), f"{split}.csv")
     if not os.path.isfile(path):
         return None
     tag = f"{dataset_name}/{split}"
@@ -555,7 +566,7 @@ def _animal_pose_lookup(ds_dir: str):
 
 
 def _animal_pose_extra(both: pd.DataFrame, name: str, expected_keys: Set[Tuple], _) -> None:
-    expected_ids = both["image"].str.rsplit(".", n=1).str[0]
+    expected_ids = both["image"].str.rsplit(".", n=1).str[0]  # one image per photo: image == photo
     assert (both["id"] == expected_ids).all(), f"{name}: id does not match image stem path"
     covered = set(zip(both["image"], both["bbox"]))
     assert len(both) == len(covered), f"{name}: {len(both) - len(covered)} duplicate (image, bbox) rows"
@@ -684,13 +695,13 @@ LANDMARK_SPECS: Dict[str, LandmarkDatasetSpec] = {
         unique_id_per_row=True,
         unique_image_per_split=True,
         check_id_disjoint=True,
-        ratio_bounds=("train", "train+test", 0.68, 0.72),
+        ratio_bounds=("train", "train+test", 0.78, 0.82),  # seeded 80:20 by photo
         ratio_on_unique_images=False,
         test_species_subset_of_train=True,
         build_raw_lookup=_animal_web_lookup,
         check_extra_consistency=lambda both, name, exp, _: _assert_exact_image_set(both, name, exp),
         vis0_at_origin=True,
-        by_image=False,
+        by_image=True,
     ),
     "Animal_Pose": LandmarkDatasetSpec(
         name="Animal_Pose",
@@ -712,15 +723,15 @@ LANDMARK_SPECS: Dict[str, LandmarkDatasetSpec] = {
         tight_to_landmarks=False,
         require_bbox=True,
         unique_id_per_row=False,
-        unique_image_per_split=False,
+        unique_image_per_split=True,
         check_id_disjoint=True,
-        ratio_bounds=("train", "train+test", 0.68, 0.72),
+        ratio_bounds=None,  # official split: checked by membership
         ratio_on_unique_images=True,
         test_species_subset_of_train=True,
         build_raw_lookup=_animal_pose_lookup,
         check_extra_consistency=_animal_pose_extra,
         per_id_cols=(),
-        by_image=False,
+        by_image=True,
     ),
     "CUB-200-2011": LandmarkDatasetSpec(
         name="CUB-200-2011",
@@ -746,7 +757,7 @@ LANDMARK_SPECS: Dict[str, LandmarkDatasetSpec] = {
         unique_id_per_row=False,
         unique_image_per_split=True,
         check_id_disjoint=False,
-        ratio_bounds=("train", "train+test", 0.68, 0.72),
+        ratio_bounds=None,  # official split: checked by membership
         ratio_on_unique_images=False,
         test_species_subset_of_train=True,
         build_raw_lookup=_cub_lookup,
@@ -773,7 +784,7 @@ LANDMARK_SPECS: Dict[str, LandmarkDatasetSpec] = {
         unique_id_per_row=False,
         unique_image_per_split=True,
         check_id_disjoint=False,
-        ratio_bounds=("train", "train+test", 0.68, 0.72),
+        ratio_bounds=None,  # official split: checked by membership
         ratio_on_unique_images=False,
         test_species_subset_of_train=True,
         build_raw_lookup=_dogflw_lookup,
@@ -786,6 +797,106 @@ ALL_NAMES = list(LANDMARK_SPECS.keys()) + [d[0] for d in REID_DATASETS]
 
 
 
+
+
+# ---------------------------------------------------------------- keypoint datasets: one row per photo
+# split.py (KEYPOINT_DATASETS) writes one row per photo: a photo with several annotated animals (several
+# animals in one image, or byte-identical copies of one photo, each labelled once) holds one entry per
+# animal in species, bbox and every part column, joined by ANIMAL_SEP. The expectation below is rebuilt
+# from the raw labels independently of split.py, and every animal is checked against its own raw label.
+ANIMAL_SEP = "|"
+# keypoint datasets without an official split: seeded per-species train fraction (by photo)
+SEEDED_TRAIN_FRAC = {"AnimalWeb": 0.8}
+# Animal_Pose keypoints that mark no body part on their own (throat, withers)
+ANIMAL_POSE_NECK_IDS = (18, 19)
+
+
+def _cub_official_split(ds_dir: str) -> Dict[str, str]:
+    cub = os.path.join(ds_dir, "CUB_200_2011")
+    paths = dict(l.split() for l in open(os.path.join(cub, "images.txt"), encoding="utf-8") if l.strip())
+    flag = dict(l.split() for l in open(os.path.join(cub, "train_test_split.txt"), encoding="utf-8") if l.strip())
+    return {f"CUB_200_2011/images/{p}": ("train" if flag[i] == "1" else "test") for i, p in paths.items()}
+
+
+def expected_photos(name: str, ds_dir: str, keys: Set[Tuple], raw_fn) -> Tuple[Dict[str, dict], Dict[str, int]]:
+    """The photos split.py must write: {representative image: {"animals": [raw key, ...] in csv animal
+    order, "split": the official split or None}}, plus counts of what is dropped.
+      - files with the same md5 are one photo (CUB is not merged: its copy pair keeps two images.txt ids)
+      - a photo whose files name different animals (AnimalWeb species, DogFLW breed, Animal_Pose: two files,
+        since an Animal_Pose id is one image) is dropped
+      - Animal_Pose: an image with no visible keypoint outside throat / withers is dropped
+      - copies are ordered train copy first, then by path; the first is the representative
+      - official split: CUB train_test_split.txt, DogFLW folder, Animal_Pose VOC -> train / part2 -> test"""
+    from concurrent.futures import ThreadPoolExecutor
+    by_img: Dict[str, List[Tuple]] = defaultdict(list)
+    for k in sorted(keys):
+        by_img[k[0]].append(k)
+    dropped = {"photos labelled as different animals": 0, "files in them": 0, "images without part keypoints": 0}
+
+    if name == "Animal_Pose":  # an image is kept if one animal has a visible keypoint outside the neck
+        def has_part(img):
+            return any(p[2] > 0 for k in by_img[img] for i, p in enumerate(raw_fn({"image": k[0], "bbox": k[1]}), 1)
+                       if i not in ANIMAL_POSE_NECK_IDS)
+        empty = [img for img in by_img if not has_part(img)]
+        dropped["images without part keypoints"] = len(empty)
+        for img in empty:
+            del by_img[img]
+
+    cub_split = _cub_official_split(ds_dir) if name == "CUB-200-2011" else {}
+    split_of = {
+        "CUB-200-2011": lambda f: cub_split[f],
+        "DogFLW": lambda f: f.split("/")[0],
+        "Animal_Pose": lambda f: "test" if f.startswith("animalpose_image_part2/") else "train",
+        "AnimalWeb": lambda f: None,
+    }[name]
+    label_of = {
+        "AnimalWeb": lambda f: os.path.basename(f).rsplit("_", 1)[0],
+        "DogFLW": lambda f: os.path.basename(f).split("_")[0],
+        "Animal_Pose": lambda f: f,
+        "CUB-200-2011": lambda f: f,
+    }[name]
+
+    imgs = sorted(by_img)
+    if name == "CUB-200-2011":
+        groups = [[f] for f in imgs]
+    else:
+        with ThreadPoolExecutor(16) as ex:
+            digest = dict(zip(imgs, ex.map(lambda f: _md5(os.path.join(ds_dir, f)), imgs)))
+        g: Dict[str, List[str]] = defaultdict(list)
+        for f in imgs:
+            g[digest[f]].append(f)
+        groups = list(g.values())
+
+    photos: Dict[str, dict] = {}
+    for files in groups:
+        files = sorted(files, key=lambda f: (split_of(f) != "train", f))
+        if len({label_of(f) for f in files}) > 1:
+            dropped["photos labelled as different animals"] += 1
+            dropped["files in them"] += len(files)
+            continue
+        photos[files[0]] = {"animals": [k for f in files for k in by_img[f]], "split": split_of(files[0])}
+    return photos, dropped
+
+
+def explode_animals(df: pd.DataFrame, photos: Dict[str, dict], groups: Sequence[str], tag: str) -> pd.DataFrame:
+    """One row per animal: species, bbox and the part columns split on ANIMAL_SEP; `image` becomes the file the
+    animal is labelled in (the photo's copy, from `photos`), `photo` the csv row's image, `animal` its index."""
+    cols = ["species", "bbox"] + list(groups)
+    out = []
+    for r in df.to_dict("records"):
+        per = {c: ("" if pd.isna(r[c]) else str(r[c])).split(ANIMAL_SEP) for c in cols}
+        n = {len(v) for v in per.values()}
+        assert len(n) == 1, f"{tag} ({r['image']}): columns hold different numbers of animals {sorted(n)}"
+        n = n.pop()
+        exp = photos.get(r["image"])
+        assert exp is not None, f"{tag}: {r['image']} is not an expected photo (dropped, or not the first copy)"
+        assert n == len(exp["animals"]), f"{tag} ({r['image']}): {n} animals, expected {len(exp['animals'])}"
+        for a, key in enumerate(exp["animals"]):
+            row = {"image": key[0], "photo": r["image"], "animal": a, "id": r["id"]}
+            row.update({c: per[c][a] for c in cols})
+            row["bbox"] = row["bbox"] or None
+            out.append(row)
+    return pd.DataFrame(out)
 
 
 def run_landmark_dataset(
@@ -802,7 +913,6 @@ def run_landmark_dataset(
     groups = list(spec.part_groups.keys())
     expected_cols = ["image", "id", "species", "bbox"] + groups if spec.require_bbox else ["image", "id", "species"] + groups
     cols_counts = {col: len(info[0]) for col, info in spec.part_groups.items()}
-    unique_cols = ["image", "id"] if spec.unique_id_per_row else (["image"] if spec.unique_image_per_split else [])
     # landmark ids pass the same group checks: each group's ids are in range and the groups cover
     # every landmark exactly once
     all_ids = [i for ids, *_ in spec.part_groups.values() for i in ids]
@@ -811,8 +921,14 @@ def run_landmark_dataset(
     )
 
     raw_fn, expected_keys, extra_lookup = spec.build_raw_lookup(ds_dir)
+    photos, dropped = expected_photos(spec.name, ds_dir, expected_keys, raw_fn)
+    kept_files = {k[0] for p in photos.values() for k in p["animals"]}
+    kept_keys = {k for k in expected_keys if k[0] in kept_files}
+    print(f"     {spec.name}: expected {len(photos)} photos from {len(expected_keys)} raw labels; dropped "
+          + ", ".join(f"{v} {k}" for k, v in dropped.items() if v))
 
-    loaded_splits: Dict[str, pd.DataFrame] = {}
+    photo_splits: Dict[str, pd.DataFrame] = {}
+    animal_splits: Dict[str, pd.DataFrame] = {}
     dims: Set[int] = set()
     for split in ("train", "val", "test"):
         df = load_split_csv(spec.name, split)
@@ -820,20 +936,23 @@ def run_landmark_dataset(
             continue
         tag = f"{spec.name}/{split}"
         check_columns(df, tag, tail=groups)
+        check_string_hygiene(df, tag)
+        assert df["image"].is_unique, f"{tag}: a photo in more than one row"
+        if spec.unique_id_per_row:
+            assert df["id"].is_unique, f"{tag}: duplicate values found in 'id'"
+
+        animals = explode_animals(df, photos, groups, tag)
         check_basic_table(
-            df,
-            tag=tag,
+            animals,
+            tag=f"{tag} (per animal)",
             expected_cols=expected_cols,
             cols_counts=cols_counts,
-            unique_cols=unique_cols,
             require_bbox=spec.require_bbox,
-            # Animal_Pose: one row per animal, several per image; an animal is (image, bbox)
-            dup_subset=["image", "bbox"],
+            dup_subset=["image", "bbox", "animal"],
         )
-        check_string_hygiene(df, tag)
-        sizes = check_images_on_disk(df, ds_dir, tag=tag, verify_decode=verify_decode)
+        sizes = check_images_on_disk(animals, ds_dir, tag=tag, verify_decode=verify_decode)
         dims |= check_coordinates_and_bboxes(
-            df,
+            animals,
             groups=groups,
             tag=tag,
             tight_to_landmarks=spec.tight_to_landmarks,
@@ -841,39 +960,45 @@ def run_landmark_dataset(
             vis0_at_origin=spec.vis0_at_origin,
         )
         assert len(dims) == 1, f"{spec.name}: splits use different point formats {sorted(dims)}"
-        check_geometry(df, sizes, groups, tag, strict=strict_geometry)
+        check_geometry(animals, sizes, groups, tag, strict=strict_geometry)
         check_landmark_annotations(
-            df,
+            animals,
             raw_kpts_fn=raw_fn,
             tag=tag,
             part_groups=spec.part_groups,
             num_landmarks=spec.num_landmarks,
             sample_n=sample_n,
         )
+        wrong = [img for img in df["image"] if photos[img]["split"] not in (None, split)]
+        assert not wrong, f"{tag}: {len(wrong)} photos outside their official split, e.g. {wrong[:3]}"
         if save_samples:
-            sample_row = df.sample(n=1, random_state=42).iloc[0]
+            sample_row = animals.sample(n=1, random_state=42).iloc[0]
             pts: List[List[float]] = []
             for g in groups:
                 pts.extend(break_coordinates(sample_row[g]))
-            bbox = parse_bbox(sample_row["bbox"]) if "bbox" in sample_row else None
             save_sample_viz(
                 os.path.join(ds_dir, sample_row["image"]),
                 points=pts,
-                bbox=bbox,
+                bbox=parse_bbox(sample_row["bbox"]),
                 out_name=f"{spec.name}_{split}",
             )
-        loaded_splits[split] = df
+        # species of a photo = its first animal's (what split.py stratifies on and species.csv counts)
+        photo_splits[split] = df.assign(species=df["species"].astype(str).str.split(ANIMAL_SEP).str[0])
+        animal_splits[split] = animals
         print(
-            f"[ok] {tag}: {len(df)} rows, {df['image'].nunique()} images, "
-            f"{df['id'].nunique()} ids, {df['species'].nunique()} species"
+            f"[ok] {tag}: {len(df)} photos, {len(animals)} animals, "
+            f"{df['id'].nunique()} ids, {photo_splits[split]['species'].nunique()} species"
         )
 
-    assert "train" in loaded_splits and "test" in loaded_splits, f"{spec.name}: missing train or test split"
+    assert "train" in photo_splits and "test" in photo_splits, f"{spec.name}: missing train or test split"
+    covered = set().union(*(set(df["image"]) for df in photo_splits.values()))
+    assert covered == set(photos), (
+        f"{spec.name}: splits hold {len(covered)} photos vs expected {len(photos)} "
+        f"(missing={sorted(set(photos) - covered)[:3]}, extra={sorted(covered - set(photos))[:3]})"
+    )
     check_disjoint_splits(
-        loaded_splits,
+        photo_splits,
         dataset_name=spec.name,
-        # Every original landmark verifier requires train/test image disjointness.
-        # Animal_Pose allows repeated image rows within a split, not across splits.
         check_image_disjoint=True,
         check_id_disjoint=spec.check_id_disjoint,
         ratio_bounds=spec.ratio_bounds,
@@ -881,17 +1006,17 @@ def run_landmark_dataset(
         test_species_subset_of_train=spec.test_species_subset_of_train,
         test_ids_subset_of_train=spec.test_ids_subset_of_train,
     )
-    # stratified by species, in split.py's unit (image, or identity for an id-disjoint split)
-    check_per_species_ratio(loaded_splits, spec.name, unit="image" if spec.by_image else "id")
-    check_species_csv(loaded_splits, spec.name, by_image=spec.by_image)
+    if spec.name in SEEDED_TRAIN_FRAC:  # stratified by species, by photo
+        check_per_species_ratio(photo_splits, spec.name, unit="image", frac=SEEDED_TRAIN_FRAC[spec.name])
+    check_species_csv(photo_splits, spec.name, by_image=spec.by_image)
 
-    both = pd.concat(list(loaded_splits.values()), ignore_index=True)
+    both = pd.concat(list(animal_splits.values()), ignore_index=True)
     check_identity_consistency(both, spec.name, spec.per_id_cols)
-    spec.check_extra_consistency(both, spec.name, expected_keys, extra_lookup)
+    spec.check_extra_consistency(both, spec.name, kept_keys, extra_lookup)
     if check_hash:
-        # a landmark id is an image / class, not an animal, so copies inside a split are expected
-        check_byte_leakage(loaded_splits, ds_dir, spec.name, warn_same_split=False)
-    print(f"[ok] {spec.name} splits: {len(both)} rows, {both['image'].nunique()} images"
+        # every copy of a photo, so no byte-identical file sits in two splits
+        check_byte_leakage(animal_splits, ds_dir, spec.name, warn_same_split=False)
+    print(f"[ok] {spec.name} splits: {sum(map(len, photo_splits.values()))} photos, {len(both)} animals"
           f"{'' if check_hash else ' (byte-leakage check skipped)'}")
 
 

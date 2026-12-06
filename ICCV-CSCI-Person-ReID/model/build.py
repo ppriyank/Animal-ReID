@@ -1,7 +1,7 @@
 from .eva_meta import eva02_large_patch14_clip_224_meta,eva02_base_patch16_clip_224_meta
 from .eva_meta_clothid import eva02_large_patch14_clip_224_meta_cloth
 from .eva_cloth_embed import *
-from .dino_v3 import dinov3_hplus_patch16_cloth, dinov3_large_patch16_cloth, dinov3_base_patch16_cloth, dinov3_small_patch16_cloth
+from .dino_v3 import dinov3_hplus_patch16_cloth, dinov3_large_patch16_cloth, dinov3_base_patch16_cloth, dinov3_small_patch16_cloth, dinov3_large_patch16_parts
 from .dino_v2 import (dinov2_giant_patch14_reg4_cloth, dinov2_large_patch14_reg4_cloth, dinov2_base_patch14_reg4_cloth,
                       dinov2_small_patch14_reg4_cloth, dinov2_large_patch14_cloth)
 from .eva_cloth_vid import eva02_brute_3D
@@ -22,6 +22,8 @@ __factory = {
     'dinov3_l_cloth': dinov3_large_patch16_cloth,
     'dinov3_b_cloth': dinov3_base_patch16_cloth,
     'dinov3_s_cloth': dinov3_small_patch16_cloth,
+
+    'dinov3_l_parts': dinov3_large_patch16_parts, 
 
     'dinov2_g_cloth': dinov2_giant_patch14_reg4_cloth,
     'dinov2_l_cloth': dinov2_large_patch14_reg4_cloth,

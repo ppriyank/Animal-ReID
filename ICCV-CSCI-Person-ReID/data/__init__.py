@@ -27,7 +27,9 @@ __factory = {
     'SealID_full': SealID_full, 
     'Shark-Whale': Shark_Whale,
     'Pigeons': Pigeons,
-    'Dog': Petface_Dog, 
+    'Dog': Petface_Dog,
+
+    'Animal_Parts':  Animal_Parts, 
 }
 
 
@@ -180,6 +182,15 @@ def build_dataloader(config, local_rank=None, teacher_mode=None, eval_mode=None)
 
         if config.DATA.DATASET == 'GZCD' or config.DATA.TIGHT_CROP:
             IMAGE_DATASET = ImageDataset_Crop
+            if dataset_fix:
+                IMAGE_DATASET = ImageDataset_Crop_fixes
+
+        if config.DATA.DATASET == 'Animal_Parts':
+            IMAGE_DATASET = ImageDataset_Parts
+            kwargs['Parts'] = config.DATA.PARTS
+            
+            
+    
     
         trainloader = DataLoaderX(dataset=IMAGE_DATASET(dataset=dataset.train, transform=transform_train,aux_info=config.DATA.AUX_INFO, train=True, **kwargs ),
                                 sampler=train_sampler,

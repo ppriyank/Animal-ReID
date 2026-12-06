@@ -218,3 +218,37 @@ def create_g_blur(img_hr, g_blur):
     blur_strength = random.choice(range(*g_blur, 2)) + 1
     img_lr = transforms.GaussianBlur(blur_strength)(img_hr)
     return img_lr    
+
+
+
+def overlay_heatmap(img, heatmap, part_mask, alpha=0.6, PART_COLORS=None):
+    """Blend part heatmaps onto images.
+
+    img: (3,H,W) or (B,3,H,W); heatmap: (P,H,W) or (B,P,H,W);
+    part_mask: (P,) or (B,P), nonzero = part visible. Returns same batch shape as img.
+    """
+    def minmax(x):  # per channel
+        lo = x.amin((-2, -1), keepdim=True)
+        hi = x.amax((-2, -1), keepdim=True)
+        return (x - lo) / (hi - lo).clamp_min(1e-8)
+
+    unbatched = img.dim() == 3
+    if unbatched:
+        img, heatmap, part_mask = img[None], heatmap[None], part_mask[None]
+
+    out = minmax(img.detach().float().cpu())                    # B,3,H,W
+    hm = minmax(heatmap.detach().float().cpu())                 # B,P,H,W
+    mask = (part_mask.detach().cpu() != 0).float()              # B,P
+    P = hm.shape[1]
+    if not PART_COLORS:  # default: evenly spaced hues, one per heatmap channel
+        import colorsys
+        PART_COLORS = [tuple(int(255 * v) for v in colorsys.hsv_to_rgb(i / max(P, 1), 1.0, 1.0)) for i in range(P)]
+    for c in range(P):
+        if not mask[:, c].any():
+            continue
+        color = torch.tensor(PART_COLORS[c % len(PART_COLORS)], dtype=torch.float32).view(1, 3, 1, 1) / 255
+        a = alpha * hm[:, c:c + 1] * mask[:, c].view(-1, 1, 1, 1)  # B,1,H,W; 0 where part absent
+        out = out * (1 - a) + color * a
+    return out[0] if unbatched else out
+
+        

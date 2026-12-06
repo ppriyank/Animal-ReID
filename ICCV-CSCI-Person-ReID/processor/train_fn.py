@@ -9,7 +9,7 @@ from torchvision.utils import save_image
 from utils.meter import AverageMeter
 from einops import rearrange, repeat
 
-from tools.utils import normalize, rearrange_mlr, expand_input, reverse_arrange
+from tools.utils import normalize, rearrange_mlr, expand_input, reverse_arrange, overlay_heatmap
 
 
 def setup_grad_cam (model , use_wrapper=None, n_head_tokens=2, chosen_index=-1, DUMP_FOLDER=None):
@@ -82,10 +82,12 @@ def default_img_loader_w_aux(cfg, data, ):
     return samples, targets, clothes, meta, camids, text, aux_info
 
 # from train import default_img_loader
-def default_img_loader_wo_aux(cfg, data, ):
+def default_img_loader_wo_aux(cfg, data, return_meta=None):
     text = None
     samples, targets, camids, _, clothes, meta = data
-    meta = None
+    if return_meta is None:
+        meta = None
+
     samples = samples.cuda(non_blocking=True)
     targets = targets.cuda(non_blocking=True)
     clothes = clothes.cuda(non_blocking=True)
@@ -481,5 +483,65 @@ def train_w_color_direct(cfg, model, train_loader, optimizer, optimizer_center, 
                         .format(epoch, (idx + 1), len(train_loader),
                                 loss_meter.avg, dist_loss.mean().item(),  acc_meter.avg, scheduler._get_lr(epoch)[0]))
     return idx 
+
+
+
+def train_w_parts(cfg, model, train_loader, optimizer, optimizer_center, loss_fn, scaler, loss_meter, acc_meter, scheduler, epoch, DEFAULT_LOADER=None, train_writer=None , training_mode="image", **kwargs):
+    if DEFAULT_LOADER is None:
+        DEFAULT_LOADER = default_img_loader_wo_aux
+    log_period = cfg.SOLVER.LOG_PERIOD
+    logger = logging.getLogger("EVA-attribure.train")
+    
+    
+
+    model.train()
+    for idx, data in enumerate(train_loader):
+        samples, targets, clothes, meta, camids, text = DEFAULT_LOADER(cfg, data, return_meta=True)
+        
+        heatmap = meta['heatmap'].cuda(non_blocking=True)
+        heatmap_exists = meta['part_mask'].cuda(non_blocking=True)
+
+        save_image(overlay_heatmap(samples, heatmap, heatmap_exists), "temp3.png")
+        overlay_heatmap
+        import pdb
+        pdb.set_trace()
+        
+        # save_image (normalize(samples), "temp.png")
+        optimizer.zero_grad()
+        optimizer_center.zero_grad()
+        with amp.autocast(enabled=True):
+            if cfg.MODEL.ADD_META:
+                if cfg.MODEL.CLOTH_ONLY:
+                    score, feat = model(samples, clothes)
+                else:
+                    score, feat = model(samples, clothes, meta)
+            else:
+                score, feat = model(samples)
+        loss = loss_fn(score, feat, targets, camids, training_mode=training_mode)
+        if cfg.TENSORBOARD:
+            train_writer.add_scalar('loss', loss.item(), epoch)
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        if 'center' in cfg.MODEL.METRIC_LOSS_TYPE:
+            for param in center_criterion.parameters():
+                param.grad.data *= (1. / cfg.SOLVER.CENTER_LOSS_WEIGHT)
+            scaler.step(optimizer_center)
+            scaler.update()
+        if isinstance(score, list):
+            acc = (score[0].max(1)[1] == targets).float().mean()
+        else:
+            acc = (score.max(1)[1] == targets).float().mean()
+
+        loss_meter.update(loss.item(), samples.shape[0])
+        acc_meter.update(acc, 1)
+
+        torch.cuda.synchronize()
+        if (idx + 1) % log_period == 0:
+            logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f}, Acc: {:.3f}, Base Lr: {:.2e}"
+                        .format(epoch, (idx + 1), len(train_loader),
+                                loss_meter.avg, acc_meter.avg, scheduler._get_lr(epoch)[0]))
+    return idx 
+    
 
 

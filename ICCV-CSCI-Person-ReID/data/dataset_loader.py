@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 import functools
 import os.path as osp
 import os 
@@ -13,7 +14,8 @@ from einops import rearrange
 from functools import partial 
 from data.rgbuc import RGBuvHistBlock, RGBuvHistBlock_Original
 from data.img_transforms import UnNormalize
-from tools.utils import normalize, colorname_to_rgb, create_low_res, create_blur_motion, create_g_blur
+import data.img_transforms as T
+from tools.utils import normalize, colorname_to_rgb, create_low_res, create_blur_motion, create_g_blur, overlay_heatmap
 
 try:
     from mmcv.fileio import FileClient
@@ -34,6 +36,29 @@ except:
     print("Decod / file_client  failed, likely multi node code")
 
 import cv2
+import importlib.util
+
+
+def _load_viz_body_parts_utils():
+    """<repo>/Datasets/VIZ_BODY_PARTS/utils.py, the shape -> Gaussian blob code shared with the part
+    visualisations (loaded by path: its name would clash with tools/utils)."""
+    repo = "/".join(osp.realpath(__file__).split("/")[:-3])
+    path = osp.join(repo, "Datasets", "VIZ_BODY_PARTS", "utils.py")
+    spec = importlib.util.spec_from_file_location("viz_body_parts_utils", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+viz_parts = _load_viz_body_parts_utils()
+
+
+def set_seed(seed):
+    """Seed the RNGs the transforms draw from (python random: RandomCroping / RandomErasing;
+    torch: torchvision RandomHorizontalFlip), so two calls replay the same augmentation."""
+    random.seed(seed)
+    np.random.seed(seed % 2**32)
+    torch.manual_seed(seed)
 
 
 def video_without_img_paths(video_path, num_threads=1):
@@ -298,12 +323,12 @@ class Video_as_Image_fixes(Video_as_Image):
         
         return img , hist_image
 
-    def fixed_fn (self, img_path):
+    def fixed_fn (self, img_path, **kwargs):
         if self.return_colors :
-            img , color_label = self.fix_loader(img_path)
+            img , color_label = self.fix_loader(img_path, **kwargs)
             return img , color_label
         else:
-            img = self.fix_loader(img_path)
+            img = self.fix_loader(img_path, **kwargs)
             return img, None  
 
     def train_loader(self, index):
@@ -338,8 +363,54 @@ class ImageDataset_fixes(Video_as_Image_fixes):
         return img, pid,camid, clothes_id,cloth_id_batch, np.asarray(aux_info).astype(np.float64)
 
 
+class ImageDataset_Crop_fixes(Video_as_Image_fixes):
+    def __init__(self, padding=5, **kwargs ):
+        self.padding = padding
+        super().__init__(**kwargs)
 
-    
+    def w_color(self, img_path, box):
+        img = read_image(img_path)
+        x,y,w,h = box
+        img = img.crop((x - self.padding, y - self.padding, x + w + self.padding, y + h + self.padding))
+        
+        img = self.transform(img)
+        denormalize = self.de_normalize(img)
+        hist_image = self.histblock(denormalize.unsqueeze(0))
+        hist_image = hist_image.mean(1) 
+        hist_image = rearrange(hist_image, "B H W -> B (H W)") 
+        if self.mode == "l2" or self.mode == "l1": 
+            hist_image = torch.nn.functional.normalize(hist_image.float() , p=self.p, dim=-1)
+        else:
+            hist_image = normalize(hist_image)
+        hist_image = hist_image.float() * self.wt
+        return img , hist_image
+
+    def train_loader(self, index):
+        img_path, pid, camid, clothes_id, box = self.dataset[index]
+        img , extra_data = self.fixed_fn (img_path, box=box)    
+        
+        cloth_id_batch = torch.tensor(clothes_id, dtype=torch.int64)
+        if self.return_colors :
+            return img, pid,camid, clothes_id,cloth_id_batch, np.asarray([0.0]), extra_data    
+        return img, pid,camid, clothes_id,cloth_id_batch, np.asarray([0.0])
+
+    def test_loader(self, index):
+        img_path, pid, camid, clothes_id, box = self.dataset[index]
+        img = read_image(img_path)
+        # img.save("temp0.png")
+        x,y,w,h = box
+        img = img.crop((x - self.padding, y - self.padding, x + w + self.padding, y + h + self.padding))
+        # img.save("temp1.png")
+        
+        img = self.transform(img)
+        cloth_id_batch = torch.tensor(clothes_id, dtype=torch.int64) 
+        if self.return_index:
+            return img, pid,camid, clothes_id,cloth_id_batch, np.asarray([0.0]), index
+        return img, pid,camid, clothes_id,cloth_id_batch, np.asarray([0.0])
+
+
+
+
 
 def pil_loader(path):
     # open path as file to avoid ResourceWarning (https://github.com/python-pillow/Pillow/issues/835)
@@ -444,3 +515,110 @@ class VideoDataset(Dataset):
     def set_epoch(self, epoch):
         self.epoch = epoch
     
+
+
+
+        
+class ImageDataset_Parts(ImageDataset):
+    """Returns the usual 6-tuple; the last slot is a dict instead of aux_info:
+        {"heatmap": (P, H, W) float tensor in [0, 1], one channel per part in self.parts order,
+         "part_mask": (P,) bool tensor, True if the source dataset annotates that part}
+    A part the dataset annotates but that is not visible (empty list) gives an all-zero channel with
+    part_mask True (a true negative); a part the dataset never labels gives part_mask False (ignore it).
+    Samples come from Animal_Parts: parts = {part: [(kind, animal, (n, 2) array of (x, y)), ...]} with
+    kind "point" / "chain" / "polygon"; each shape becomes a Gaussian blob of the distance to it, drawn by
+    Datasets/VIZ_BODY_PARTS/utils.py (gaussian_from_shape).
+    """
+    PART_COLORS = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 200, 0), (0, 255, 255), (255, 0, 255)]
+
+    # per-part multiplier on the heatmap Gaussian sigma (spread); parts not listed use 1.0.
+    # Parts marked by one or two points that stand for a larger area get a wider spread
+    # (one point per wing in CUB, ear base points in Animal-Pose, tail base only).
+    PART_RADIUS = {
+        "Eyes":  2.0,
+        "Mouth": 1.5,
+        "Ear":   2.0,
+        "Tail":  1.5,
+        "Legs":  1.5,
+        "Wings": 2.5,
+    }
+
+    def __init__(self, Parts=None, sigma_frac=0.05, min_sigma=4.0, part_radius=None, **kwargs ):
+        # self.parts = [ "Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings" ]
+        self.parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order
+        self.sigma_frac = sigma_frac  # Gaussian sigma as a fraction of the keypoint extent (animal size)
+        self.min_sigma = min_sigma    # in image pixels, so tiny parts still cover a few pixels
+        # override some or all of PART_RADIUS, e.g. part_radius={"Wings": 3.0}
+        self.part_radius = {**self.PART_RADIUS, **(part_radius or {})}
+        super().__init__(**kwargs)
+        # self.__getitem__( 0 )
+        # self.__getitem__( 20000 )
+        # self.__getitem__( 25000 )
+
+    def generate_heatmap(self, img, _parts):
+        """img: PIL image; _parts: {part: [(kind, animal, (n, 2) points), ...]} in img pixels.
+        Returns one 3-channel PIL image per part in self.parts, grey (R = G = B = 255 * heatmap, the max over
+        the part's shape blobs, Datasets/VIZ_BODY_PARTS/utils.py gaussian_from_shape), so it takes the same
+        transform as img. Parts with no shape all share one black image.
+        sigma = sigma_frac * the animal's keypoint extent (at least min_sigma) * PART_RADIUS[part]."""
+        W, H = img.size
+        shapes = [(name, kind, a, pts[np.isfinite(pts).all(1)])  # drop NaN points
+                  for name, items in _parts.items() if name in self.parts for kind, a, v in items
+                  for pts in [np.asarray(v, dtype=np.float32).reshape(-1, 2)]]
+        shapes = [sh for sh in shapes if len(sh[3])]
+
+        # sigma per animal from all its keypoints (no bbox in AnimalWeb; one photo can hold several)
+        extent = {}
+        for _, _, a, pts in shapes:
+            extent[a] = np.concatenate([extent[a], pts]) if a in extent else pts
+        base_sigma = {a: max(self.min_sigma, self.sigma_frac * float(np.hypot(*np.ptp(p, 0))))
+                      for a, p in extent.items()}
+
+        maps = {}
+        for name, kind, a, pts in shapes:
+            sigma = base_sigma[a] * self.part_radius.get(name, 1.0)
+            # blob only in a window of 4 sigma around the shape: beyond it exp(-8) < 0.5 / 255, 0 in uint8
+            x0, y0 = np.maximum(np.floor(pts.min(0) - 4 * sigma).astype(int), 0)
+            x1, y1 = np.minimum(np.ceil(pts.max(0) + 4 * sigma).astype(int) + 1, (W, H))
+            if x0 >= x1 or y0 >= y1:
+                continue
+            yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+            hm = maps.setdefault(name, np.zeros((H, W), np.float32))
+            np.maximum(hm[y0:y1, x0:x1], viz_parts.gaussian_from_shape(xx, yy, pts, sigma, kind),
+                       out=hm[y0:y1, x0:x1])
+        black = Image.new("RGB", (W, H))
+        heatmaps = []
+        for name in self.parts:
+            if name not in maps:
+                heatmaps.append(black)
+                continue
+            grey = Image.fromarray(np.round(maps[name] * 255).astype(np.uint8))  # "L"
+            heatmaps.append(Image.merge("RGB", (grey, grey, grey)))
+        return heatmaps
+
+    def __getitem__(self, index):
+        img_path, pid, camid, clothes_id, _parts = self.dataset[index]
+        img = read_image(img_path, self.grey_scale)
+        cloth_id_batch = torch.tensor(clothes_id, dtype=torch.int64)
+
+        heatmaps = self.generate_heatmap(img, _parts)  # P 3-channel PIL images
+        part_mask = torch.tensor([p in _parts for p in self.parts])
+        
+        
+        seed = random.randint(0, 2**31 - 1)  # new draw per sample, replayed for every heatmap
+        set_seed(seed)
+        img = self.transform(img)
+        done = {}  # parts sharing one image (the black one) are transformed once: same seed, same input
+        for hm in heatmaps:
+            if id(hm) not in done:
+                set_seed(seed)
+                done[id(hm)] = self.transform(hm)[:1]
+        heatmap = torch.cat([done[id(hm)] for hm in heatmaps], 0)
+        # save_image(overlay_heatmap(img, heatmap, part_mask, PART_COLORS=self.PART_COLORS), "temp2.png")
+        
+        meta = {"heatmap": heatmap, "part_mask": part_mask}
+        if self.return_index:
+            return img, pid,camid, clothes_id,cloth_id_batch, meta, index
+        return img, pid,camid, clothes_id,cloth_id_batch, meta
+    
+

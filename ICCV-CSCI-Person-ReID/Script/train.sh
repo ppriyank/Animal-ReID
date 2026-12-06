@@ -1,6 +1,6 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_27
+#SBATCH --job-name=M_28
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
@@ -84,14 +84,15 @@ DATASET=SealID_full
 DATASET=Shark-Whale
 SEED=1244
 # items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
-items=("iPanda-50" "Amur-Tigers" "GZCD")
+items=("iPanda-50" "Amur-Tigers" "SealID_full")
+# items=("iPanda-50" "Amur-Tigers" "GZCD")
 # items=("Pigeons" "Dog")
 
 MODEL=dinov3_l_cloth
 NAME_TAG=Dv3_Image
 
-MODEL=dinov3_h_cloth
-NAME_TAG=DH-v3_Image
+# MODEL=dinov3_h_cloth
+# NAME_TAG=DH-v3_Image
 
 # MODEL=dinov3_b_cloth
 # NAME_TAG=Dv3-B-Image
@@ -114,10 +115,10 @@ for DATASET in "${items[@]}"; do
     echo "$DATASET"
     NAME="$DATASET"_$NAME_TAG
 
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-        MODEL.NAME $MODEL \
-        OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
+    # CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+    #     train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+    #     MODEL.NAME $MODEL \
+    #     OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
 
     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
     ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
@@ -132,7 +133,7 @@ done
 # # ########## Train EVA-L
 # for DATASET in "${items[@]}"; do
 #     echo "$DATASET"
-#     NAME="$DATASET"_ONLY_IMG
+#     NAME="$DATASET"_EVA-L
     
 #     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
 #         train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
@@ -146,6 +147,11 @@ done
 #         DATA.TEST_BATCH 10 \
 #         TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
 # done
+
+
+
+
+
 
 
 
