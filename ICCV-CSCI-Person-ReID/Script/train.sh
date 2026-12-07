@@ -1,16 +1,16 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_37
+#SBATCH --job-name=M_49
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 #SBATCH -C gmem48 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
-#SBATCH -p gpu --qos=day
+###SBATCH -p gpu --qos=day
 
 #####SBATCH -c8
 ####SBATCH -C gmemT48 --gres=gpu:turing:2
-####SBATCH -p gpu --qos=day
+###
 ###SBATCH -p gpu --qos=short
 ##################SBATCH -p gpu -c12 --qos=preempt 
 ################SBATCH -p gpu -c8 --qos=preempt --exclude=c1-2
@@ -122,12 +122,13 @@ BATCH=32                # images per GPU (global batch = BATCH * NUM_GPU)
 NUM_INSTANCES=4         # images per identity in a batch -> BATCH/NUM_INSTANCES ids per GPU
 WARMUP=5
 # linear LR scaling: REF_LR was tuned for REF_BATCH global images (8 per GPU x 2 GPUs)
-REF_LR=2e-5
-REF_BATCH=16
-LR=$(awk -v lr=$REF_LR -v b=$BATCH -v g=$NUM_GPU -v r=$REF_BATCH 'BEGIN{printf "%.3e", lr*b*g/r}')
-(( BATCH % NUM_INSTANCES == 0 )) || { echo "BATCH ($BATCH) must be divisible by NUM_INSTANCES ($NUM_INSTANCES)"; exit 1; }
-echo "Global batch $((BATCH*NUM_GPU)) ($BATCH x $NUM_GPU GPUs) -> BASE_LR $LR, warmup $WARMUP epochs"
-SOLVER_ARGS="DATA.BATCH_SIZE $BATCH DATA.NUM_INSTANCES $NUM_INSTANCES SOLVER.BASE_LR $LR SOLVER.WARMUP_EPOCHS $WARMUP"
+# REF_LR=2e-5
+# REF_BATCH=16
+# LR=$(awk -v lr=$REF_LR -v b=$BATCH -v g=$NUM_GPU -v r=$REF_BATCH 'BEGIN{printf "%.3e", lr*b*g/r}')
+# (( BATCH % NUM_INSTANCES == 0 )) || { echo "BATCH ($BATCH) must be divisible by NUM_INSTANCES ($NUM_INSTANCES)"; exit 1; }
+# echo "Global batch $((BATCH*NUM_GPU)) ($BATCH x $NUM_GPU GPUs) -> BASE_LR $LR, warmup $WARMUP epochs"
+# SOLVER_ARGS="DATA.BATCH_SIZE $BATCH DATA.NUM_INSTANCES $NUM_INSTANCES SOLVER.BASE_LR $LR SOLVER.WARMUP_EPOCHS $WARMUP"
+SOLVER_ARGS="DATA.BATCH_SIZE $BATCH DATA.NUM_INSTANCES $NUM_INSTANCES SOLVER.WARMUP_EPOCHS $WARMUP TRAIN.PART_DRAIN_WT 0.01"
 
 
 
@@ -159,6 +160,24 @@ TRAIN() {
     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt
 }
 
+# ######### no KL loss    
+# NAME=Dv3-Parts-NoKL
+# TRAIN "TRAIN.PART_KL_WT 0.0 " $NAME
+# EVAL $NAME 
+
+# ######### no Focal Loss 
+# NAME=Dv3-Parts-NoFocal
+# TRAIN "TRAIN.PART_FOCAL_WT 0.0 " $NAME
+# EVAL $NAME 
+                
+# ######### JS Div loss
+# NAME=Dv3-Parts-JS
+# TRAIN "TRAIN.JS_DIV True " $NAME
+# EVAL $NAME 
+
+
+
+
 # ######### vanilla
 # NAME=Dv3-Parts 
 # TRAIN "" $NAME
@@ -179,21 +198,6 @@ TRAIN() {
 # TRAIN "MODEL.TOP_K 6 " $NAME
 # EVAL $NAME "MODEL.TOP_K 6 "
 
-# ######### no KL loss    
-# NAME=Dv3-Parts-NoKL
-# TRAIN "TRAIN.PART_KL_WT 0.0 " $NAME
-# EVAL $NAME 
-
-# ######### no Focal Loss 
-# NAME=Dv3-Parts-NoFocal
-# TRAIN "TRAIN.PART_FOCAL_WT 0.0 " $NAME
-# EVAL $NAME 
-                
-######### JS Div loss
-NAME=Dv3-Parts-JS
-TRAIN "TRAIN.JS_DIV True " $NAME
-EVAL $NAME 
-
 # ######### No Smoothing
 # NAME=Dv3-Parts-NoSmo 
 # TRAIN "TRAIN.PART_KL_SMOOTH 0.0 " $NAME
@@ -204,10 +208,24 @@ EVAL $NAME
 # TRAIN "MODEL.ID_LOSS_WEIGHT 0.0 " $NAME
 # EVAL $NAME 
 
+# ######### No CE - No smooth 
+# NAME=Dv3-Parts-No-CE_Smo
+# TRAIN "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 " $NAME
+# EVAL $NAME 
+
+# ######### No CE - No smooth - very small Diversity loss
+# NAME=Dv3-Parts-No-CE_Smo_Div
+# TRAIN "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 TRAIN.PART_DIV_WT 0.1 " $NAME
+# EVAL $NAME 
+
+
+
+
 
 # Diverse_Loss(atten)
 # Whether feat + feat_parts.mean(1) helps ReID
-# Remove Classification loss 
+
+
 
 
 

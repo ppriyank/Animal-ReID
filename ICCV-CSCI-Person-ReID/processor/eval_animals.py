@@ -1,3 +1,4 @@
+import os
 import time
 import math
 import datetime
@@ -151,11 +152,11 @@ def _average_ranks(x):
 
 
 @torch.no_grad()
-def extract_img_heatmaps(model, dataloader, device=None, cfg=None, evaluator=None, dump=None):
+def extract_img_heatmaps(model, dataloader, device=None, cfg=None, evaluator=None, dump=None, dump_every=30):
     """Runs the model (eval mode returns part attention, B x P x h x w) over the test set and accumulates
     heatmap_metrics per part. Returns sums / counts of shape (P, len(HEATMAP_METRICS)), all-reduced over
-    ranks, and the dataset's part names. dump: path of a png showing ground truth vs attention for the
-    first batch (rank 0)."""
+    ranks, and the dataset's part names. dump: base path of the pngs showing ground truth vs attention
+    (rank 0): one every `dump_every` batches of this rank, saved as <dump>_batch<index>.png."""
     parts = list(dataloader.dataset.parts)
     sums = torch.zeros(len(parts), len(HEATMAP_METRICS), device=device, dtype=torch.float64)
     counts = torch.zeros_like(sums)
@@ -174,8 +175,11 @@ def extract_img_heatmaps(model, dataloader, device=None, cfg=None, evaluator=Non
             sums[:, j] += torch.nan_to_num(m[k]).sum(0).double()
             counts[:, j] += ok.sum(0).double()
 
-        if dump and n_iter == 0 and (not dist.is_initialized() or dist.get_rank() == 0):
-            _dump_heatmaps(imgs, atten, heatmap, heatmap_exists, dump)
+        # one png every `dump_every` batches (rank 0 only), first n images of the batch
+        if dump and (not dist.is_initialized() or dist.get_rank() == 0) and n_iter % dump_every == 0:
+            base, ext = os.path.splitext(dump)
+            _dump_heatmaps(imgs, atten, heatmap, heatmap_exists, f"{base}_batch{n_iter}{ext or '.png'}",
+                           part_names=parts)
 
     if dist.is_initialized():
         dist.all_reduce(sums)
@@ -195,7 +199,6 @@ def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, 
 
     dump_path = None
     if dump:
-        import os
         dump_path = os.path.join(cfg.OUTPUT_DIR, f"heatmaps_epoch{epoch}.png")
     sums, counts, parts = extract_img_heatmaps(model, val_loader, device=device, cfg=cfg, dump=dump_path)
     # NaN where a metric has no defined value (e.g. AUC when the part region covers every patch), never 0

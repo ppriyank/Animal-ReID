@@ -197,6 +197,8 @@ _C.SOLVER.CENTER_LOSS_WEIGHT = 0.0005
 # Settings of weight decay
 _C.SOLVER.WEIGHT_DECAY = 0.05
 _C.SOLVER.WEIGHT_DECAY_BIAS = 0.05
+# max global grad norm (after AMP unscale) in train_w_parts; <= 0 disables clipping
+_C.SOLVER.CLIP_GRAD = 1.0
 
 # decay rate of learning rate
 _C.SOLVER.GAMMA = 0.1
@@ -250,13 +252,22 @@ _C.DATA.TIGHT_CROP = None
 _C.MODEL.LORA = None
 
 
-_C.DATA.PARTS = ["Eyes", "Mouth", "Mouth", "Ear", "Tail", "Legs", "Wings"]
+_C.DATA.PARTS = ["Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings"]
 # train_w_parts: weights of the part attention vs heatmap losses (loss/custom_loss.py)
 _C.TRAIN.PART_KL_WT = 1.0     # Part_KL_Loss
 _C.TRAIN.PART_FOCAL_WT = 1.0  # Part_Focal_Loss
 _C.TRAIN.PART_DIV_WT = 1.0  # Part_Divergence Loss
+_C.TRAIN.PART_DRAIN_WT = 1.0     # Part_Drain_Loss: visible part's attention leaking to cls / register tokens
+_C.TRAIN.PART_DRAIN_MASS = 0.5   # no drain penalty while at least this share of attention is on the patches
 _C.MODEL.TOP_K = 1  
 
 
 _C.TRAIN.JS_DIV = False  
-_C.TRAIN.PART_KL_SMOOTH = 0.2 
+_C.TRAIN.JS_KL_GRAD = 0.1  # JS_DIV only: adds 0.1 * grad KL so a saturated JS (map off the heatmap) still learns; 0 = plain JS
+_C.TRAIN.PART_KL_SMOOTH = 0.2
+# learnable per-part score (DinoV3_Parts.Parts_score) weighting Part_KL / Part_Focal per part:
+# weight = (1 - sigmoid(score))^GAMMA, score trained towards the part's batch pointing hit rate; better localised -> lower weight
+_C.TRAIN.PART_SCORE_WT = 1.0     # weight of the score's own BCE loss; 0 = off (equal part weights)
+_C.TRAIN.PART_SCORE_GAMMA = 2.0  # sharpness of the weighting; 0 = equal weights (score still trained)
+_C.TRAIN.PART_SCORE_LR = 1e-2    # constant Adam lr of Parts_score (own optimizer, not grad-clipped)
+

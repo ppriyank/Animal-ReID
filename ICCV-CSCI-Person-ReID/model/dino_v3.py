@@ -22,6 +22,7 @@ from timm.models.registry import register_model
 from model.utils import pooling
 
 
+
 __all__ = ['DinoV3']
 
 
@@ -104,6 +105,19 @@ class DinoV3Attention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
         self.return_atten = return_atten
 
+    def log_prefix_attention(self, q, k):
+        """Log of the head-mean attention of the prefix-token queries (cls / registers / part tokens) over all
+        tokens: B x num_prefix_tokens x N, float32, without dropout. Same logits as scaled_dot_product_attention
+        (computed in fp32 here), but log_softmax instead of softmax: the softmax underflows to exactly 0 (~100 below the row max) and a 0
+        has no gradient, so a part map collapsed onto the prefix tokens could not be pulled back by the part
+        losses; in log space it stays finite and so does its gradient. Only the prefix rows are computed."""
+        npt = self.num_prefix_tokens
+        # fp32 even under autocast (only npt rows, cheap): fp16 q @ k^T can overflow to inf -> NaN in log_softmax
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            logits = (q[:, :, :npt].float() * (1 / math.sqrt(q.size(-1)))) @ k.float().transpose(-2, -1)  # B, H, npt, N
+            log_attn = torch.log_softmax(logits, dim=-1)
+        return torch.logsumexp(log_attn, dim=1) - math.log(log_attn.shape[1])       # log mean over heads
+
     def forward(self, x, rope=None):
         B, N, C = x.shape
         qkv = self.qkv(x)  # module call so LoRA-wrapped qkv (MergedLinear) contributes its update
@@ -118,8 +132,11 @@ class DinoV3Attention(nn.Module):
         drop = self.attn_drop if self.training else 0.
 
         if self.return_atten:  
+            x = F.scaled_dot_product_attention(q, k, v, dropout_p=drop)
             # explicit softmax(QK^T) so the weights can be returned
-            x, attn_weight = scaled_dot_product_attention(q, k, v, dropout_p=drop)
+            # x, _ = scaled_dot_product_attention(q, k, v, dropout_p=drop)
+            # returned in log space (see log_prefix_attention), prefix-token rows only
+            attn_weight = self.log_prefix_attention(q, k)
         else:                  
             # fused kernel, attention weights not materialised          
             x, attn_weight = F.scaled_dot_product_attention(q, k, v, dropout_p=drop), None
@@ -238,6 +255,11 @@ class DinoV3(nn.Module):
     @torch.jit.ignore
     def no_weight_decay(self):
         return {'cls_token', 'reg_token'}
+
+    @torch.jit.ignore
+    def no_optimizer(self):
+        """Parameter names make_optimizer leaves out: updated by their own optimizer elsewhere."""
+        return set()
 
     @torch.jit.ignore
     def set_grad_checkpointing(self, enable=True):
@@ -380,16 +402,21 @@ class DinoV3_LoRA(DinoV3):
 # cros sanimal parts similarity 
 class DinoV3_Parts(DinoV3):
     """DINOv3 + one learnable token per body part.
+    # [cls, reg x R, part x P, patches]
+    # part attentino is averaged across  `top_k_atten` blocks
 
-    Token layout: [cls, reg x R, part x P, patches]. Only the last `top_k_atten` blocks compute explicit
-    attention (the rest keep the fused SDPA kernel); the part-token -> patch attention of those blocks,
-    averaged over heads and blocks, is returned as a B x P x H x W map to supervise with part heatmaps.
-    train: (cls_score, feat, part_atten)    eval: feat
+    Parts_score (P,): learnable logit per part; sigmoid(Parts_score) is trained (loss.custom_loss.Part_Score_Loss)
+    towards the part's pointing hit rate, and part_score_weights turns it into the per-part weight of every part
+    loss (well localised -> high score -> low weight).
+
+    train: (cls_score, feat, part_feats, part_log_atten, part_score)    eval: part_atten (= exp(part_log_atten))
     """
-    def __init__(self, Parts=None, top_k_atten=1, **kwargs):
+    def __init__(self, Parts=None, top_k_atten=1, parts_score_lr=1e-2, **kwargs):
+        
         assert Parts, "DinoV3_Parts needs the list of part names (cfg.DATA.PARTS)"
         Parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order: same as ImageDataset_Parts
         self.num_parts = len(Parts)
+
         super().__init__(new_params=['Parts'], return_atten=True, 
         num_head_tokens= self.num_parts, **kwargs)
         
@@ -399,26 +426,40 @@ class DinoV3_Parts(DinoV3):
         self.part_start = self.num_prefix_tokens - self.num_parts   # index of the first part token
         self.Parts = nn.Parameter(torch.zeros(1, self.num_parts, self.embed_dim))
         trunc_normal_(self.Parts, std=.02)
+        # 0 logits = score 0.5 = equal weights at the start
+        self.Parts_score = nn.Parameter(torch.zeros(self.num_parts))
 
         n_blocks = len(self.blocks)
         for i, blk in enumerate(self.blocks):
             explicit = i >= n_blocks - self.top_k_atten
             blk.return_atten = blk.attn.return_atten = explicit
 
+        self.parts_score(parts_score_lr) 
+
+    def parts_score(self, parts_score_lr):
+        self.part_score_optimizer = torch.optim.Adam([self.Parts_score], lr=parts_score_lr)
+
     @torch.jit.ignore
     def no_weight_decay(self):
         return set(super().no_weight_decay()) | {'Parts'}
+
+    @torch.jit.ignore
+    def no_optimizer(self):
+        # Parts_score has its own Adam in processor.train_fn.train_w_parts
+        return set(super().no_optimizer()) | {'Parts_score'}
 
     def prefix_tokens(self, B):
         return super().prefix_tokens(B) + [self.Parts.expand(B, -1, -1)]
 
     def part_attention(self, Atten):
-        """Attention from part tokens to patch tokens -> B x P x H x W (rows of the softmax, sum to <= 1)."""
+        """Log attention from part tokens to patch tokens -> B x P x H x W: log of the head- and block-mean
+        softmax rows (exp of a row sums to <= 1, the rest is on the prefix tokens). Atten holds log weights of
+        the prefix rows (DinoV3Attention.log_prefix_attention), averaged here in log space so nothing underflows to 0."""
         H, W = self._grid
         ps, npt = self.part_start, self.num_prefix_tokens
-        A = torch.stack([at[:, ps:npt, npt:] for at in Atten], dim=0)   # top_k_layers, B, Parts, HW
-        A = A.float().mean(0)                                       # B, P, HW
-        return rearrange(A, "B P (H W) -> B P H W", H=H, W=W)
+        L = torch.stack([at[:, ps:npt, npt:] for at in Atten], dim=0)   # top_k_layers, B, Parts, HW
+        L = torch.logsumexp(L.float(), dim=0) - math.log(L.shape[0])  # B, P, HW: log mean over blocks
+        return rearrange(L, "B P (H W) -> B P H W", H=H, W=W)
 
     def forward_part_heads(self, x, pre_logits: bool = False):
         ps, npt = self.part_start, self.num_prefix_tokens
@@ -429,7 +470,7 @@ class DinoV3_Parts(DinoV3):
 
     def forward(self, x, cloth_id=None):
         x, Atten = self.forward_features(x, cloth_id)
-        Parts_attention = self.part_attention(Atten)
+        Parts_log_attention = self.part_attention(Atten)               # B, P, H, W (log)
 
         parts = self.forward_part_heads(x)
         if self.spatial_avg:
@@ -438,8 +479,10 @@ class DinoV3_Parts(DinoV3):
             feat = self.forward_head(x, pre_logits=True)
         
         if not self.training:
-            return Parts_attention
-        return self.head(feat), feat, parts, Parts_attention
+            return Parts_log_attention.exp()                            # attention probabilities
+        # train: log attention, so the part losses keep a gradient where the softmax underflows to 0
+        # Parts_score returned through forward (clone: in the graph) so DDP (find_unused_parameters=True) sees it as used
+        return self.head(feat), feat, parts, Parts_log_attention, self.Parts_score.clone()
 
 
 
@@ -495,9 +538,16 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
     """ DINOv3 ViT-L/16 (LVD-1689M), CLS-token pooling, ImageNet mean/std """
     Parts = kwargs['config'].DATA.PARTS
     top_k_atten = kwargs['config'].MODEL.TOP_K 
+
+    parts_score_lr = kwargs['config'].TRAIN.PART_SCORE_LR
+    
     kwargs.setdefault('global_pool', 'token')
+
     return _create_dinov3('timm/vit_large_patch16_dinov3.lvd1689m', pretrained=pretrained,
                           embed_dim=1024, depth=24, num_heads=16, 
-                          by_parts=True, Parts=Parts, top_k_atten=top_k_atten, **kwargs)
+                          by_parts=True, Parts=Parts, top_k_atten=top_k_atten, 
+                          parts_score_lr=parts_score_lr,
+
+                          **kwargs)
 
 

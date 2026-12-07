@@ -10,7 +10,8 @@ from utils.meter import AverageMeter
 from einops import rearrange, repeat
 
 from tools.utils import normalize, rearrange_mlr, expand_input, reverse_arrange, overlay_heatmap, _dump_heatmaps
-from loss.custom_loss import Diverse_Loss, Part_KL_Loss, Part_Focal_Loss
+from loss.custom_loss import Diverse_Loss, Part_KL_Loss, Part_Focal_Loss, Part_Score_Loss, Part_Drain_Loss, _part_valid
+from model.utils.convert_score_to_weights import part_score_weights, part_pointing
 
 def setup_grad_cam (model , use_wrapper=None, n_head_tokens=2, chosen_index=-1, DUMP_FOLDER=None):
     def reshape_transform(tensor, height=16, width=16, n_head_tokens=n_head_tokens):
@@ -492,73 +493,120 @@ def train_w_parts(cfg, model, train_loader, optimizer, optimizer_center, loss_fn
     log_period = cfg.SOLVER.LOG_PERIOD
     logger = logging.getLogger("EVA-attribure.train")
     
+    net = model.module if hasattr(model, 'module') else model
+
     Diversity_loss = Diverse_Loss(eps=1e-8, reduction="mean")
-    Part_KL = Part_KL_Loss(smoothing=cfg.TRAIN.PART_KL_SMOOTH, Jensen_Shannon_div=cfg.TRAIN.JS_DIV)
+    Part_KL = Part_KL_Loss(smoothing=cfg.TRAIN.PART_KL_SMOOTH, Jensen_Shannon_div=cfg.TRAIN.JS_DIV,
+                           js_kl_grad=cfg.TRAIN.JS_KL_GRAD)
     Part_Focal = Part_Focal_Loss(gamma=2.0, beta=4.0, neg_weight=0.1)
-    # running mean of each loss term over the epoch, weighted as it enters the total (they sum to Loss)
-    # reid = loss_fn (ID + triplet, weighted inside make_loss)
-    term_meters = {k: AverageMeter() for k in ("reid", "div", "kl", "focal")}
-    n_no_mass = 0  # visible parts whose attention has (almost) no mass on the patches, left out of KL / focal
+    Part_Drain = Part_Drain_Loss(min_mass=cfg.TRAIN.PART_DRAIN_MASS)
+    # learnable per-part scores (model.Parts_score) learn each part's pointing hit rate and set the per-part
+    # weights of KL / focal: well-localised part (high hit rate) -> low weight
+    Part_Score = Part_Score_Loss(target_clamp=0.05)
+    use_part_score = cfg.TRAIN.PART_SCORE_WT > 0
+    # Parts_score has its own Adam (kept on the model so its state survives across epochs): the main optimizer
+    # is SGD and the global grad clip (backbone-dominated norm) would shrink its tiny gradient ~30x
+    score_optimizer = net.part_score_optimizer 
+     
+    ignore = net.no_optimizer()                               # params with their own optimizer: not clipped
+    clip_params = [p for n, p in net.named_parameters() if n not in ignore]
+    term_keys = ("reid", "div", "kl", "focal", "drain", "score")
+    term_meters = {k: AverageMeter() for k in term_keys}
+    # training pointing hit rate per part (part_pointing), mean over the epoch's steps with the part present
+    point_sum = torch.zeros(net.num_parts, device="cuda")
+    point_cnt = torch.zeros(net.num_parts, device="cuda")
+    # pre-clip global grad norm over the finite steps: sum, max; and steps with inf/nan grads (skipped)
+    grad_norm_sum, grad_norm_max, n_finite, n_nonfinite = torch.zeros(4, device="cuda").unbind()
+    # meters and sums hold GPU tensors (no host sync per step); they are read only at log time
 
     model.train()
     for idx, data in enumerate(train_loader):
         samples, targets, clothes, meta, camids, text = DEFAULT_LOADER(cfg, data, return_meta=True)
         
-        heatmap = meta['heatmap'].cuda(non_blocking=True)
-        heatmap_exists = meta['part_mask'].cuda(non_blocking=True)
+        heatmap = meta['heatmap'].cuda(non_blocking=True)            # B, P, 224, 224
+        heatmap_exists = meta['part_mask'].cuda(non_blocking=True)   # B, P
         # save_image(overlay_heatmap(samples, heatmap, heatmap_exists), "temp3.png")
-        # save_image(heatmap.reshape(-1, 1, 224, 224), "temp4.png")
         
         optimizer.zero_grad()
         optimizer_center.zero_grad()
+        score_optimizer.zero_grad()
         with amp.autocast(enabled=True):
-            score, feat, feat_parts, atten = model(samples)
+            score, feat, feat_parts, log_atten, part_score = model(samples)
+            # log_atten: B, P, h, w (patch grid, log attention)  ||  heatmap: B, P, 224, 224
+        # the part losses take log_atten: a map whose softmax underflowed to 0 keeps its gradient there;
+        # probabilities only for the pointing metric (no gradient) and dumps
+        atten = log_atten.detach().exp()
 
-        # _dump_heatmaps(samples, atten, heatmap, heatmap_exists, path="train.png",)
-        # atten Batch, Parts, HW
-        # heatmap : batch, Parts, 224, 224 
+        # _dump_heatmaps(samples, atten, heatmap, heatmap_exists, path="train.png", part_names=net.part_names)
         feat = feat + feat_parts.mean(1)
-        
+
+        # (B, P) a part is supervised only where it is labelled (heatmap_exists) and visible (non-empty heatmap,
+        # e.g. not cropped / fully erased); every part loss below skips the rest, so a sample with no visible
+        # part adds nothing to them
+        part_valid = _part_valid(heatmap, heatmap_exists)
+
+        # (P,) per-part weights from the scores (no gradient), shared by KL and focal; None = equal weights
+        part_w = part_score_weights(part_score, cfg.TRAIN.PART_SCORE_GAMMA) if use_part_score else None
+
         terms = {
             "reid": loss_fn(score, feat, targets, camids, training_mode=training_mode),
-            "div": cfg.TRAIN.PART_DIV_WT * Diversity_loss(feat_parts),
+            # only between visible parts: an absent part's token is not pushed around
+            "div": cfg.TRAIN.PART_DIV_WT * Diversity_loss(feat_parts, mask=part_valid),
             # part attention vs heatmap; heatmap_exists marks the parts the sample's dataset labels
-            "kl": cfg.TRAIN.PART_KL_WT * Part_KL(atten, heatmap, heatmap_exists),
-            "focal": cfg.TRAIN.PART_FOCAL_WT * Part_Focal(atten, heatmap, heatmap_exists),
+            "kl": cfg.TRAIN.PART_KL_WT * Part_KL(log_atten, heatmap, heatmap_exists, part_weight=part_w),
+            "focal": cfg.TRAIN.PART_FOCAL_WT * Part_Focal(log_atten, heatmap, heatmap_exists, part_weight=part_w),
+            # visible parts must keep their attention on the patches, not on cls / register tokens
+            "drain": cfg.TRAIN.PART_DRAIN_WT * Part_Drain(log_atten, heatmap, heatmap_exists),
         }
+
+        # the score learns each part's batch pointing hit rate: eyes found -> score up -> weight down
+        score_target, score_present = part_pointing(atten, heatmap, heatmap_exists)
+        terms["score"] = cfg.TRAIN.PART_SCORE_WT * Part_Score(part_score, score_target, score_present)
         loss = sum(terms.values())
         for k, v in terms.items():
-            term_meters[k].update(v.item(), samples.shape[0])
-        n_no_mass += Part_KL.n_no_mass
+            term_meters[k].update(v.detach(), samples.shape[0])
+        point_sum += score_target                                  # already 0 for parts not present
+        point_cnt += score_present
 
-        if cfg.TENSORBOARD:
-            train_writer.add_scalar('loss', loss.item(), epoch)
-            for k, v in terms.items():
-                train_writer.add_scalar(f'loss_{k}', v.item(), epoch)
         scaler.scale(loss).backward()
+        # unscale first so the clip threshold is on the true gradient norm; the norm is inf/nan on an
+        # fp16 overflow step, which scaler.step then skips
+        scaler.unscale_(optimizer)
+        scaler.unscale_(score_optimizer)
+        max_norm = cfg.SOLVER.CLIP_GRAD if cfg.SOLVER.CLIP_GRAD > 0 else float('inf')  # inf: measure only
+        grad_norm = torch.nn.utils.clip_grad_norm_(clip_params, max_norm)
+        finite = torch.isfinite(grad_norm)
+        grad_norm_sum = grad_norm_sum + torch.where(finite, grad_norm, 0.)
+        grad_norm_max = torch.where(finite, torch.maximum(grad_norm_max, grad_norm), grad_norm_max)
+        n_finite, n_nonfinite = n_finite + finite, n_nonfinite + ~finite
         scaler.step(optimizer)
+        scaler.step(score_optimizer)
         scaler.update()
         if 'center' in cfg.MODEL.METRIC_LOSS_TYPE:
             for param in center_criterion.parameters():
                 param.grad.data *= (1. / cfg.SOLVER.CENTER_LOSS_WEIGHT)
             scaler.step(optimizer_center)
             scaler.update()
-        if isinstance(score, list):
-            acc = (score[0].max(1)[1] == targets).float().mean()
-        else:
-            acc = (score.max(1)[1] == targets).float().mean()
+        
+        # accuracy = pointing hit rate (part_pointing), mean over the parts present in the batch
+        acc = score_target.sum() / score_present.sum().clamp(min=1)
 
-        loss_meter.update(loss.item(), samples.shape[0])
+        loss_meter.update(loss.detach(), samples.shape[0])
         acc_meter.update(acc, 1)
 
-        torch.cuda.synchronize()
         if (idx + 1) % log_period == 0:
-            logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f} (ReID {:.3f}, Div {:.3f}, KL {:.3f}, Focal {:.3f}), "
-                        "Acc: {:.3f}, Base Lr: {:.2e}, Parts w/o attention: {}"
-                        .format(epoch, (idx + 1), len(train_loader), loss_meter.avg,
-                                *(term_meters[k].avg for k in ("reid", "div", "kl", "focal")),
-                                acc_meter.avg, scheduler._get_lr(epoch)[0], n_no_mass))
+            logger.info("Epoch[{}] Iteration[{}/{}] Loss: {:.3f} (ReID {:.3f}, Div {:.3f}, KL {:.3f}, Focal {:.3f}, Drain {:.3f}, Score {:.3f}), "
+                        "Acc (pointing): {:.3f}, Base Lr: {:.2e}, "
+                        "Grad norm {:.2f} (max {:.2f}, non-finite steps {}, clip {})"
+                        .format(epoch, (idx + 1), len(train_loader), loss_meter.avg.item(),
+                                *(term_meters[k].avg.item() for k in term_keys),
+                                acc_meter.avg.item(), scheduler._get_lr(epoch)[0],
+                                (grad_norm_sum / n_finite.clamp(min=1)).item(), grad_norm_max.item(),
+                                int(n_nonfinite.item()), cfg.SOLVER.CLIP_GRAD))
+            # per part: pointing (epoch mean) and this step's part_w, the raw weight passed to KL / focal
+            point = (point_sum / point_cnt.clamp(min=1)).tolist()
+            pw = part_w.tolist() if part_w is not None else None
+            logger.info("Part pointing / part_w: " + ", ".join(
+                f"{name} {point[j]:.2f}" + (f" / {pw[j]:.3f}" if pw is not None else "")
+                for j, name in enumerate(net.part_names)))
     return idx 
-    
-
-

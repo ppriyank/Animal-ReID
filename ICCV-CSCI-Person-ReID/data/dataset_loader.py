@@ -1,6 +1,7 @@
 import torch
 import torch.nn.functional as F
 import functools
+import copy
 import os.path as osp
 import os 
 from PIL import Image
@@ -531,9 +532,10 @@ class ImageDataset_Parts(ImageDataset):
     """
     PART_COLORS = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 200, 0), (0, 255, 255), (255, 0, 255)]
 
-    # per-part multiplier on the heatmap Gaussian sigma (spread); parts not listed use 1.0.
+    # default per-part multiplier on the heatmap Gaussian sigma (spread); parts not listed use 1.0.
     # Parts marked by one or two points that stand for a larger area get a wider spread
     # (one point per wing in CUB, ear base points in Animal-Pose, tail base only).
+    # Animal_Parts overrides it per source dataset (Animal_Parts.PART_RADIUS, passed with sample_source).
     PART_RADIUS = {
         "Eyes":  2.0,
         "Mouth": 1.5,
@@ -543,28 +545,51 @@ class ImageDataset_Parts(ImageDataset):
         "Wings": 2.5,
     }
 
-    def __init__(self, Parts=None, sigma_frac=0.05, min_sigma=4.0, part_radius=None, transform=None, **kwargs ):
+    def __init__(self, Parts=None, sigma_frac=0.05, min_sigma=4.0, part_radius=None, sample_source=None,
+                 transform=None, **kwargs ):
         # self.parts = [ "Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings" ]
         self.parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order
         self.sigma_frac = sigma_frac  # Gaussian sigma as a fraction of the keypoint extent (animal size)
         self.min_sigma = min_sigma    # in image pixels, so tiny parts still cover a few pixels
-        # override some or all of PART_RADIUS, e.g. part_radius={"Wings": 3.0}
-        self.part_radius = {**self.PART_RADIUS, **(part_radius or {})}
+        # part_radius overrides some or all of PART_RADIUS: {part: r} for every sample, e.g. {"Wings": 3.0}, or,
+        # with sample_source (image path -> source dataset, Animal_Parts.source), {dataset: {part: r}}
+        # (Animal_Parts.PART_RADIUS); images of a dataset not listed use PART_RADIUS
+        self.sample_source = sample_source
+        if sample_source is None:
+            self.part_radius = {**self.PART_RADIUS, **(part_radius or {})}
+        else:
+            self.part_radius = {ds: {**self.PART_RADIUS, **r} for ds, r in (part_radius or {}).items()}
         
-        # heatmap cannot have random erasing heatmaps 
-        self.heatmap_transform = transform
-        self.heatmap_transform = T.Compose([t for t in transform.transforms if not isinstance(t, (T.Normalize, T.RandomErasing))])
+        # heatmaps replay the image's transform (same seed) without Normalize; RandomErasing is replayed too
+        # but fills with 0, so an erased part loses its target there (fully erased -> all-zero heatmap ->
+        # left out of the part losses) instead of asking the model to attend to the grey box
+        self.heatmap_transform = T.Compose([self._zero_fill(t) for t in transform.transforms
+                                            if not isinstance(t, T.Normalize)])
         super().__init__(transform=transform, **kwargs)
-        # self.__getitem__( 0 )
-        # self.__getitem__( 20000 )
-        # self.__getitem__( 25000 )
+        # self.__getitem__( 0, viz=True )
+        # self.__getitem__( 10000, viz=True )
+        # self.__getitem__( 20000, viz=True )
+        # self.__getitem__( 25000, viz=True )
 
-    def generate_heatmap(self, img, _parts):
+    @staticmethod
+    def _zero_fill(t):
+        if isinstance(t, T.RandomErasing):
+            t = copy.copy(t)
+            t.mean = [0.0] * len(t.mean)
+        return t
+
+    def radius_of(self, img_path=None):
+        """{part: sigma multiplier} for the image (its source dataset's, with sample_source)."""
+        if self.sample_source is None:
+            return self.part_radius
+        return self.part_radius.get(self.sample_source.get(img_path), self.PART_RADIUS)
+
+    def generate_heatmap(self, img, _parts, img_path=None):
         """img: PIL image; _parts: {part: [(kind, animal, (n, 2) points), ...]} in img pixels.
         Returns one 3-channel PIL image per part in self.parts, grey (R = G = B = 255 * heatmap, the max over
         the part's shape blobs, Datasets/VIZ_BODY_PARTS/utils.py gaussian_from_shape), so it takes the same
         transform as img. Parts with no shape all share one black image.
-        sigma = sigma_frac * the animal's keypoint extent (at least min_sigma) * PART_RADIUS[part]."""
+        sigma = sigma_frac * the animal's keypoint extent (at least min_sigma) * radius_of(img_path)[part]."""
         W, H = img.size
         shapes = [(name, kind, a, pts[np.isfinite(pts).all(1)])  # drop NaN points
                   for name, items in _parts.items() if name in self.parts for kind, a, v in items
@@ -578,9 +603,10 @@ class ImageDataset_Parts(ImageDataset):
         base_sigma = {a: max(self.min_sigma, self.sigma_frac * float(np.hypot(*np.ptp(p, 0))))
                       for a, p in extent.items()}
 
+        radius = self.radius_of(img_path)
         maps = {}
         for name, kind, a, pts in shapes:
-            sigma = base_sigma[a] * self.part_radius.get(name, 1.0)
+            sigma = base_sigma[a] * radius.get(name, 1.0)
             # blob only in a window of 4 sigma around the shape: beyond it exp(-8) < 0.5 / 255, 0 in uint8
             x0, y0 = np.maximum(np.floor(pts.min(0) - 4 * sigma).astype(int), 0)
             x1, y1 = np.minimum(np.ceil(pts.max(0) + 4 * sigma).astype(int) + 1, (W, H))
@@ -600,12 +626,12 @@ class ImageDataset_Parts(ImageDataset):
             heatmaps.append(Image.merge("RGB", (grey, grey, grey)))
         return heatmaps
 
-    def __getitem__(self, index):
+    def __getitem__(self, index, viz=False):
         img_path, pid, camid, clothes_id, _parts = self.dataset[index]
         img = read_image(img_path, self.grey_scale)
         cloth_id_batch = torch.tensor(clothes_id, dtype=torch.int64)
 
-        heatmaps = self.generate_heatmap(img, _parts)  # P 3-channel PIL images
+        heatmaps = self.generate_heatmap(img, _parts, img_path)  # P 3-channel PIL images
         part_mask = torch.tensor([p in _parts for p in self.parts])
         
         
@@ -618,7 +644,8 @@ class ImageDataset_Parts(ImageDataset):
                 set_seed(seed)
                 done[id(hm)] = self.heatmap_transform(hm)[:1]
         heatmap = torch.cat([done[id(hm)] for hm in heatmaps], 0)
-        # save_image(overlay_heatmap(img, heatmap, part_mask, PART_COLORS=self.PART_COLORS), "temp2.png")
+        if viz:
+            save_image(overlay_heatmap(img, heatmap, part_mask, PART_COLORS=self.PART_COLORS), "temp2.png")
         
         meta = {"heatmap": heatmap, "part_mask": part_mask}
         if self.return_index:

@@ -2,6 +2,7 @@ import os
 import sys
 import shutil
 import errno
+import math
 import json
 import os.path as osp
 import torch
@@ -222,13 +223,30 @@ def create_g_blur(img_hr, g_blur):
 
 
 
-def overlay_heatmap(img, heatmap, part_mask, alpha=0.6, PART_COLORS=None, img_opacity=1.0, gamma=1.0):
+# fixed colour per part channel (cfg.DATA.PARTS order, duplicates dropped: Eyes, Mouth, Ear, Tail, Legs, Wings)
+PART_COLORS = ('red', 'green', 'yellow', 'blue', 'orange', 'pink')
+_NAMED_RGB = {'red': (255, 0, 0), 'green': (0, 255, 0), 'blue': (0, 0, 255), 'yellow': (255, 255, 0),
+              'orange': (255, 165, 0), 'pink': (255, 105, 180), 'cyan': (0, 255, 255), 'magenta': (255, 0, 255),
+              'purple': (128, 0, 128), 'white': (255, 255, 255)}
+
+
+def _rgb(color):
+    """Colour name (see _NAMED_RGB) or (r, g, b) in 0..255 -> (r, g, b)."""
+    return _NAMED_RGB[color.lower()] if isinstance(color, str) else tuple(color)
+
+
+def overlay_heatmap(img, heatmap, part_mask, alpha=0.6, PART_COLORS=PART_COLORS, img_opacity=1.0, gamma=1.0, on_top=None,
+                    strength=None):
     """Blend part heatmaps onto images.
 
     img: (3,H,W) or (B,3,H,W); heatmap: (P,H,W) or (B,P,H,W);
     part_mask: (P,) or (B,P), nonzero = part visible. Returns same batch shape as img.
+    PART_COLORS: one colour per part channel, a name ('red', ...) or an (r, g, b) tuple in 0..255.
     img_opacity: <1 dims the RGB image (fades to black) so the heatmap stands out.
     gamma: <1 boosts weak heatmap activations (hm ** gamma), making patches more intense.
+    on_top: optional (P,) or (B,P), nonzero = paint that part in a second pass, over all the others
+        (parts are otherwise painted in channel order, a later one covering an earlier one).
+    strength: optional (P,) or (B,P) in [0, 1], multiplies each part's opacity (1 = drawn as usual).
     """
     def minmax(x):  # per channel
         lo = x.amin((-2, -1), keepdim=True)
@@ -238,30 +256,75 @@ def overlay_heatmap(img, heatmap, part_mask, alpha=0.6, PART_COLORS=None, img_op
     unbatched = img.dim() == 3
     if unbatched:
         img, heatmap, part_mask = img[None], heatmap[None], part_mask[None]
+        on_top = None if on_top is None else on_top[None]
+        strength = None if strength is None else strength[None]
 
     out = minmax(img.detach().float().cpu()) * img_opacity      # B,3,H,W
     hm = minmax(heatmap.detach().float().cpu()) ** gamma        # B,P,H,W
     mask = (part_mask.detach().cpu() != 0).float()              # B,P
+    if strength is not None:
+        mask = mask * strength.detach().float().cpu().clamp(0, 1)
     P = hm.shape[1]
-    if not PART_COLORS:  # default: evenly spaced hues, one per heatmap channel
-        import colorsys
-        PART_COLORS = [tuple(int(255 * v) for v in colorsys.hsv_to_rgb(i / max(P, 1), 1.0, 1.0)) for i in range(P)]
-    for c in range(P):
-        if not mask[:, c].any():
-            continue
-        color = torch.tensor(PART_COLORS[c % len(PART_COLORS)], dtype=torch.float32).view(1, 3, 1, 1) / 255
-        a = alpha * hm[:, c:c + 1] * mask[:, c].view(-1, 1, 1, 1)  # B,1,H,W; 0 where part absent
-        out = out * (1 - a) + color * a
+    if on_top is None:
+        passes = [mask]
+    else:
+        top = (on_top.detach().cpu() != 0).float()
+        passes = [mask * (1 - top), mask * top]
+    for pmask in passes:
+        for c in range(P):
+            if not pmask[:, c].any():
+                continue
+            color = torch.tensor(_rgb(PART_COLORS[c % len(PART_COLORS)]), dtype=torch.float32).view(1, 3, 1, 1) / 255
+            a = alpha * hm[:, c:c + 1] * pmask[:, c].view(-1, 1, 1, 1)  # B,1,H,W; 0 where part absent
+            out = out * (1 - a) + color * a
     return out[0] if unbatched else out
 
         
 
-def _dump_heatmaps(imgs, atten, heatmap, part_mask, path, n=8, alpha=1.0, img_opacity=0.4, gamma=0.5):
-    # rows: ground-truth heatmaps over the image, then the part attention (upsampled) over the image
+def _label_panel(panel, text, color=(255, 255, 255), scale=2):
+    """Writes `text` at the top-left of a (3, H, W) image in [0, 1]: a box filled with `color` (name or rgb),
+    black or white text by the box brightness, drawn with Pillow's default font enlarged `scale` times."""
+    from PIL import ImageDraw, ImageFont
+    rgb = _rgb(color)
+    ink = (0, 0, 0) if 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2] > 128 else (255, 255, 255)
+    font = ImageFont.load_default()
+    x0, y0, x1, y1 = ImageDraw.Draw(Image.new("RGB", (1, 1))).textbbox((0, 0), text, font=font)
+    tag = Image.new("RGB", (x1 - x0 + 6, y1 - y0 + 4), rgb)
+    ImageDraw.Draw(tag).text((3 - x0, 2 - y0), text, fill=ink, font=font)
+    tag = tag.resize((tag.width * scale, tag.height * scale), Image.NEAREST)
+    im = Image.fromarray((panel.clamp(0, 1).permute(1, 2, 0).numpy() * 255).astype("uint8"))
+    im.paste(tag, (3, 3))
+    return torch.from_numpy(np.array(im)).permute(2, 0, 1).float() / 255
+
+
+def _dump_heatmaps(imgs, atten, heatmap, part_mask, path, n=8, alpha=1.0, img_opacity=0.4, gamma=0.5,
+                   part_names=None):
+    """Saves a png grid with one column per image (the first n) and four rows:
+        1. ground-truth heatmaps of the labelled parts (part_mask)
+        2. model part attention (upsampled), only for the labelled parts
+        3. model part attention for all part tokens, drawn as row 2 without the validity mask
+        4. the middle image alone, then each of its P part attention maps on its own (no validity mask),
+           each panel titled with the part name (part_names, in the part's colour), padded with black
+           panels to the row width (wraps onto more rows if P + 1 > n)
+    Colours are the same per part in all rows (PART_COLORS). Overlays are built on the CPU; call it under
+    torch.no_grad() so upsampling atten builds no autograd graph."""
     imgs, atten, heatmap, part_mask = imgs[:n].float(), atten[:n].float(), heatmap[:n].float(), part_mask[:n]
     up = F.interpolate(atten, size=imgs.shape[-2:], mode="bilinear", align_corners=False)
-    gt = overlay_heatmap(imgs, heatmap, part_mask, alpha=alpha, img_opacity=img_opacity, gamma=gamma)
-    pred = overlay_heatmap(imgs, up, part_mask, alpha=alpha, img_opacity=img_opacity, gamma=gamma)
+    kw = dict(alpha=alpha, img_opacity=img_opacity, gamma=gamma)
+    gt = overlay_heatmap(imgs, heatmap, part_mask, **kw)
+    pred = overlay_heatmap(imgs, up, part_mask, **kw)
+    pred_all = overlay_heatmap(imgs, up, torch.ones_like(part_mask), **kw)
+    # row 4: middle image, then one panel per part attention map
+    m, P = len(imgs) // 2, up.shape[1]
+    img_m = overlay_heatmap(imgs[m:m + 1], up[m:m + 1], torch.zeros_like(part_mask[m:m + 1]), **kw)  # image only
+    single = torch.eye(P, dtype=part_mask.dtype, device=part_mask.device)                       # P,P one-hot
+    per_part = overlay_heatmap(imgs[m:m + 1].expand(P, -1, -1, -1), up[m:m + 1].expand(P, -1, -1, -1), single, **kw)
+    names = list(part_names) if part_names else [f"part {c}" for c in range(P)]
+    img_m = _label_panel(img_m[0], "Image")[None]
+    per_part = torch.stack([_label_panel(per_part[c], names[c], PART_COLORS[c % len(PART_COLORS)]) for c in range(P)])
+    row4 = torch.cat([img_m, per_part], 0)
+    pad = (-len(row4)) % len(imgs)
+    row4 = torch.cat([row4, torch.zeros(pad, *row4.shape[1:])], 0)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    save_image(torch.cat([gt, pred], 0), path, nrow=len(imgs))
+    save_image(torch.cat([gt, pred, pred_all, row4], 0), path, nrow=len(imgs))
 

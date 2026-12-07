@@ -188,6 +188,9 @@ def build_dataloader(config, local_rank=None, teacher_mode=None, eval_mode=None)
         if config.DATA.DATASET == 'Animal_Parts':
             IMAGE_DATASET = ImageDataset_Parts
             kwargs['Parts'] = config.DATA.PARTS
+            # heatmap blob size per source dataset (Animal_Parts.PART_RADIUS)
+            kwargs['part_radius'] = dataset.PART_RADIUS
+            kwargs['sample_source'] = dataset.source
             
             
     
