@@ -90,7 +90,7 @@ def make_loss(cfg, num_classes):    # modified by gu
         def loss_func(score, feat, target):
             return F.cross_entropy(score, target)
 
-    elif cfg.DATA.SAMPLER == 'softmax_triplet':
+    elif 'softmax_triplet' in cfg.DATA.SAMPLER:
         if cfg.TRAIN.HYBRID:
             assert cfg.TRAIN.TRAIN_VIDEO, "Motion loss with images? and no Video??? "
             ML_LOSS = Motion_loss(debug=cfg.TRAIN.DEBUG)

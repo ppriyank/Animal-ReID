@@ -1,12 +1,12 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_49
+#SBATCH --job-name=M_60
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 #SBATCH -C gmem48 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
-###SBATCH -p gpu --qos=day
+#SBATCH -p gpu --qos=day
 
 #####SBATCH -c8
 ####SBATCH -C gmemT48 --gres=gpu:turing:2
@@ -118,16 +118,12 @@ DATASET=Animal_Parts
 MODEL=dinov3_l_parts
 TRAIN_step_FN=train_w_parts
 
-BATCH=32                # images per GPU (global batch = BATCH * NUM_GPU)
+BATCH=48                # images per GPU (global batch = BATCH * NUM_GPU)
 NUM_INSTANCES=4         # images per identity in a batch -> BATCH/NUM_INSTANCES ids per GPU
 WARMUP=5
-# linear LR scaling: REF_LR was tuned for REF_BATCH global images (8 per GPU x 2 GPUs)
-# REF_LR=2e-5
-# REF_BATCH=16
-# LR=$(awk -v lr=$REF_LR -v b=$BATCH -v g=$NUM_GPU -v r=$REF_BATCH 'BEGIN{printf "%.3e", lr*b*g/r}')
-# (( BATCH % NUM_INSTANCES == 0 )) || { echo "BATCH ($BATCH) must be divisible by NUM_INSTANCES ($NUM_INSTANCES)"; exit 1; }
-# echo "Global batch $((BATCH*NUM_GPU)) ($BATCH x $NUM_GPU GPUs) -> BASE_LR $LR, warmup $WARMUP epochs"
-# SOLVER_ARGS="DATA.BATCH_SIZE $BATCH DATA.NUM_INSTANCES $NUM_INSTANCES SOLVER.BASE_LR $LR SOLVER.WARMUP_EPOCHS $WARMUP"
+# 4e-5 = LR of the 1-GPU run Dv3-Parts-2-1244. SGD + DDP (grads averaged) -> scaled linearly with NUM_GPU in TRAIN()
+BASE_LR=4e-5
+(( BATCH % NUM_INSTANCES == 0 )) || { echo "BATCH ($BATCH) must be divisible by NUM_INSTANCES ($NUM_INSTANCES)"; exit 1; }
 SOLVER_ARGS="DATA.BATCH_SIZE $BATCH DATA.NUM_INSTANCES $NUM_INSTANCES SOLVER.WARMUP_EPOCHS $WARMUP TRAIN.PART_DRAIN_WT 0.01"
 
 
@@ -148,74 +144,90 @@ EVAL() {
 }
 
 TRAIN() {
-    local VAR=$1
-    local NAME=$2
+    local NAME=$1
+    local VAR=$2
+    
+    # BASE_LR x NUM_GPU (linear, not scaled by BATCH). A SOLVER.BASE_LR in VAR still wins (it comes later on the command line).
+    local LR=$(awk -v lr=$BASE_LR -v n=$NUM_GPU 'BEGIN{printf "%.3e", lr*n}')
+    echo "Global batch $((BATCH*NUM_GPU)) ($BATCH x $NUM_GPU GPUs) -> BASE_LR $LR, warmup $WARMUP epochs" | tee -a ucf_output/$NAME-$SEED.txt
 
     ### Train (saves to Dump/$NAME-$SEED/"$MODEL"_best.pth)
     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
         train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
         AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN \
-        MODEL.NAME $MODEL $SOLVER_ARGS $VAR \
+        MODEL.NAME $MODEL $SOLVER_ARGS SOLVER.BASE_LR $LR $VAR \
         OUTPUT_DIR $NAME-$SEED SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt
     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt
 }
 
 # ######### no KL loss    
 # NAME=Dv3-Parts-NoKL
-# TRAIN "TRAIN.PART_KL_WT 0.0 " $NAME
+# TRAIN $NAME "TRAIN.PART_KL_WT 0.0 " 
 # EVAL $NAME 
 
 # ######### no Focal Loss 
 # NAME=Dv3-Parts-NoFocal
-# TRAIN "TRAIN.PART_FOCAL_WT 0.0 " $NAME
+# TRAIN $NAME "TRAIN.PART_FOCAL_WT 0.0 " 
 # EVAL $NAME 
                 
 # ######### JS Div loss
 # NAME=Dv3-Parts-JS
-# TRAIN "TRAIN.JS_DIV True " $NAME
+# TRAIN $NAME "TRAIN.JS_DIV True " 
 # EVAL $NAME 
 
 
 
 
-# ######### vanilla
-# NAME=Dv3-Parts 
-# TRAIN "" $NAME
-# EVAL $NAME
+######### vanilla
+NAME=Dv3-Parts 
+TRAIN $NAME "" 
+EVAL $NAME
+
+######### vanilla
+NAME=Dv3-Parts-Sampled 
+TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id " 
+EVAL $NAME
+
+
+
+
+
+
+
 
 # ######### no diverse loss    
 # NAME=Dv3-Parts-NoDiv
-# TRAIN "TRAIN.PART_DIV_WT 0.0" $NAME
+# TRAIN $NAME "TRAIN.PART_DIV_WT 0.0"
 # EVAL $NAME
 
 # ######### last 3 layers of mean attention 
 # NAME=Dv3-Parts-3
-# TRAIN "MODEL.TOP_K 3 " $NAME
+# TRAIN $NAME "MODEL.TOP_K 3 "
 # EVAL $NAME "MODEL.TOP_K 3 "
         
 # ######### last 6 layers of mean attention 
 # NAME=Dv3-Parts-6
-# TRAIN "MODEL.TOP_K 6 " $NAME
+# TRAIN $NAME "MODEL.TOP_K 6 " 
 # EVAL $NAME "MODEL.TOP_K 6 "
 
 # ######### No Smoothing
 # NAME=Dv3-Parts-NoSmo 
-# TRAIN "TRAIN.PART_KL_SMOOTH 0.0 " $NAME
+# TRAIN $NAME "TRAIN.PART_KL_SMOOTH 0.0 "
 # EVAL $NAME 
 
 # ######### No CE 
 # NAME=Dv3-Parts-NoCE 
-# TRAIN "MODEL.ID_LOSS_WEIGHT 0.0 " $NAME
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 " 
 # EVAL $NAME 
 
 # ######### No CE - No smooth 
 # NAME=Dv3-Parts-No-CE_Smo
-# TRAIN "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 " $NAME
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 "
 # EVAL $NAME 
 
 # ######### No CE - No smooth - very small Diversity loss
 # NAME=Dv3-Parts-No-CE_Smo_Div
-# TRAIN "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 TRAIN.PART_DIV_WT 0.1 " $NAME
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 TRAIN.PART_DIV_WT 0.1 "
 # EVAL $NAME 
 
 
@@ -224,7 +236,7 @@ TRAIN() {
 
 # Diverse_Loss(atten)
 # Whether feat + feat_parts.mean(1) helps ReID
-
+# Design transofrmer removing class / register token draining completely ... loss funciton in model design 
 
 
 
@@ -254,14 +266,9 @@ TRAIN() {
 
 # srun --pty bash 
 rsync -a ucf_output/* ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
-
+rsync -r ~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/ ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/
 
 
 
 # cd ~/Animal-ReID/ICCV-CSCI-Person-ReID/
 # sbatch Script/train.sh
-
-
-# rsync -r /data/priyank/synthetic/Animals/Pigeons ucf0:/home/c3-0/datasets/Animals_ReID/
-# rsync -r ~/Animal-ReID/Datasets/Pigeons ucf0:~/Animal-ReID/Datasets/
-# https://github.com/LucyKuncheva/Animal-Identification-from-Video

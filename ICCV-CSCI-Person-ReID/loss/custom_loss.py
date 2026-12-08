@@ -249,7 +249,7 @@ def _masked_mean(per_part, valid, part_weight=None):
 class Part_Score_Loss(nn.Module):
     r"""Trains DinoV3_Parts.Parts_score to predict how well each part is localised.
 
-    part_score (P,) logits; target (P,) in [0, 1], the batch pointing hit rate of each part (part_pointing);
+    part_score (P,) logits; target (P,) in [0, 1], the batch mass on part of each part (part_mass);
     present (P,) bool. A better-localised part has a higher
     target, so sigmoid(score) rises and part_score_weights lowers that part's weight. BCE with logits, mean
     over the parts present in the batch; the target is detached, so only the score learns here.

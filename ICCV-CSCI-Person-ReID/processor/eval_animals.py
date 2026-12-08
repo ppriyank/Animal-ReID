@@ -155,19 +155,22 @@ def _average_ranks(x):
 def extract_img_heatmaps(model, dataloader, device=None, cfg=None, evaluator=None, dump=None, dump_every=30):
     """Runs the model (eval mode returns part attention, B x P x h x w) over the test set and accumulates
     heatmap_metrics per part. Returns sums / counts of shape (P, len(HEATMAP_METRICS)), all-reduced over
-    ranks, and the dataset's part names. dump: base path of the pngs showing ground truth vs attention
+    ranks, the presence-classifier confusion counts (P, 4) = [TP, FN, FP, TN] (prediction: logit > 0, target:
+    heatmap_exists = meta['part_mask'], counted where meta['presence_mask']), and the dataset's part names. dump: base path of the pngs showing ground truth vs attention
     (rank 0): one every `dump_every` batches of this rank, saved as <dump>_batch<index>.png."""
     parts = list(dataloader.dataset.parts)
     sums = torch.zeros(len(parts), len(HEATMAP_METRICS), device=device, dtype=torch.float64)
     counts = torch.zeros_like(sums)
+    presence_cm = torch.zeros(len(parts), 4, device=device, dtype=torch.float64)   # TP, FN, FP, TN per part
     
     for n_iter, data in enumerate(dataloader):
         imgs = data[0].to(device)
         meta = data[5]
         heatmap = meta['heatmap'].to(device, non_blocking=True)
         heatmap_exists = meta['part_mask'].to(device, non_blocking=True)
+        presence_mask = meta['presence_mask'].to(device, non_blocking=True).bool()
         with torch.autocast(device_type="cuda", dtype=torch.float16):
-            atten = model(imgs)
+            atten, parts_presence = model(imgs)
         
         m, valid = heatmap_metrics(atten, heatmap, heatmap_exists)
         for j, k in enumerate(HEATMAP_METRICS):
@@ -175,22 +178,31 @@ def extract_img_heatmaps(model, dataloader, device=None, cfg=None, evaluator=Non
             sums[:, j] += torch.nan_to_num(m[k]).sum(0).double()
             counts[:, j] += ok.sum(0).double()
 
+        # per-part presence classifier vs the presence label, only where the label is known (presence_mask)
+        pred, gt, k = parts_presence.float() > 0, heatmap_exists.bool(), presence_mask
+        presence_cm += torch.stack([(k & pred & gt).sum(0), (k & ~pred & gt).sum(0),
+                                    (k & pred & ~gt).sum(0), (k & ~pred & ~gt).sum(0)], dim=1).double()
+
         # one png every `dump_every` batches (rank 0 only), first n images of the batch
         if dump and (not dist.is_initialized() or dist.get_rank() == 0) and n_iter % dump_every == 0:
             base, ext = os.path.splitext(dump)
             _dump_heatmaps(imgs, atten, heatmap, heatmap_exists, f"{base}_batch{n_iter}{ext or '.png'}",
-                           part_names=parts)
+                           part_names=parts, presence_logits=parts_presence, presence=heatmap_exists,
+                           presence_mask=presence_mask)
 
     if dist.is_initialized():
         dist.all_reduce(sums)
         dist.all_reduce(counts)
-    return sums, counts, parts
+        dist.all_reduce(presence_cm)
+    return sums, counts, presence_cm, parts
 
 
 def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, rank_writer=None, mAP_writer=None, prefix=None, dump=None, evaluator=None):
     """Quality of the part attention maps against the ground-truth part heatmaps on the test split.
-    Returns (pointing game accuracy, mean AUC), both in [0, 1] or NaN when undefined (no map defines it),
-    in the places evaluate_fn expects (rank1, mAP), so model selection / early stopping use the pointing game."""
+    Returns (mass on part, pointing), each the part-balanced mean (mean over the maps of each part, then the plain
+    mean over the parts that have maps, so Eyes / Mouth, ~54% of the maps, do not dominate), in [0, 1] or NaN when
+    undefined, in the places evaluate_fn expects (rank1, mAP): model selection / early stopping use the mass on
+    part, which unlike pointing / AUC drops when the attention spreads over the image."""
     logger = logging.getLogger('EVA-attribure')
     since = time.time()
     model.eval()
@@ -200,13 +212,15 @@ def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, 
     dump_path = None
     if dump:
         dump_path = os.path.join(cfg.OUTPUT_DIR, f"heatmaps_epoch{epoch}.png")
-    sums, counts, parts = extract_img_heatmaps(model, val_loader, device=device, cfg=cfg, dump=dump_path)
+    sums, counts, presence, parts = extract_img_heatmaps(model, val_loader, device=device, cfg=cfg, dump=dump_path)
     # NaN where a metric has no defined value (e.g. AUC when the part region covers every patch), never 0
     nan = torch.tensor(float("nan"), dtype=sums.dtype, device=sums.device)
     per_part = torch.where(counts > 0, sums / counts.clamp(min=1), nan).cpu()
     tot_s, tot_c = sums.sum(0), counts.sum(0)
     overall = torch.where(tot_c > 0, tot_s / tot_c.clamp(min=1), nan).cpu()     # over all scored maps
     n_maps = counts[:, HEATMAP_METRICS.index("chance")].long().cpu()          # chance is defined for every scored map
+    # part-balanced: plain mean over the parts of the per-part means (parts with no defined value left out)
+    part_mean = torch.nanmean(per_part, dim=0)
 
     if not dist.is_initialized() or dist.get_rank() == 0:
         col = {"pointing": "Pointing", "chance": "(chance)", "mass_on_part": "Mass on part",
@@ -218,18 +232,34 @@ def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, 
         for i, name in enumerate(parts):
             output(f"{name:10}{int(n_maps[i]):>8}" + "".join(fmt(per_part[i, j].item(), k) for j, k in enumerate(HEATMAP_METRICS)))
         output(f"{'All':10}{int(n_maps.sum()):>8}" + "".join(fmt(overall[j].item(), k) for j, k in enumerate(HEATMAP_METRICS)))
+        output(f"{'Part-mean':10}{int(n_maps.sum()):>8}" + "".join(fmt(part_mean[j].item(), k) for j, k in enumerate(HEATMAP_METRICS)))
+        # presence classifier: accuracy, recall on present / absent images, balanced accuracy (mean of the two)
+        output(f"Part presence classifier (logit > 0 vs heatmap_exists) : {cfg.DATA.DATASET} --------------------")
+        output(f"{'Part':10}{'# present':>10}{'# absent':>10}{'Accuracy':>12}{'Recall+':>12}{'Recall-':>12}{'Bal. acc':>12}")
+        pct = lambda v: f"{'-':>12}" if math.isnan(v) else f"{v:>12.1%}"
+        div = lambda a, b: a / b if b > 0 else float("nan")
+        def presence_row(name, c):
+            tp, fn, fp, tn = c.tolist()
+            rp, rn = div(tp, tp + fn), div(tn, tn + fp)
+            bal = float("nan") if math.isnan(rp) or math.isnan(rn) else (rp + rn) / 2
+            output(f"{name:10}{int(tp + fn):>10}{int(fp + tn):>10}" + pct(div(tp + tn, tp + fn + fp + tn))
+                   + pct(rp) + pct(rn) + pct(bal))
+        for i, name in enumerate(parts):
+            presence_row(name, presence[i])
+        presence_row("All", presence.sum(0))
         output(f"time {time.time() - since:.0f}s ------------------------------------------------------------------------------------")
 
     # NaN if undefined: eval_step's comparisons (rank1 > best, rank1 + drop < best) are False for NaN, so an
     # undefined score is never taken as the best epoch and never triggers early stopping
-    pointing = overall[HEATMAP_METRICS.index("pointing")].item()
-    auc = overall[HEATMAP_METRICS.index("auc")].item()
-    logger.info("Validation Results - Epoch: {}".format(epoch))
+    mass = part_mean[HEATMAP_METRICS.index("mass_on_part")].item()
+    pointing = part_mean[HEATMAP_METRICS.index("pointing")].item()
+    logger.info("Validation Results - Epoch: {} | model selection: mass on part (part-mean) {:.1%}, "
+                "pointing (part-mean) {:.1%}".format(epoch, mass, pointing))
     if rank_writer:
-        rank_writer.add_scalar('pointing_game', pointing, epoch)
-        mAP_writer.add_scalar('attention_auc', auc, epoch)
+        rank_writer.add_scalar('mass_on_part', mass, epoch)
+        mAP_writer.add_scalar('pointing_game', pointing, epoch)
     torch.cuda.empty_cache()
-    return pointing, auc
+    return mass, pointing
 
 
 

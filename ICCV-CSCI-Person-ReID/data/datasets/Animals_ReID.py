@@ -173,7 +173,6 @@ class Animal_Parts(object):
         part ("point" / "chain" / "polygon", see to_shapes); `animal` indexes the animal in the image.
         A part the source dataset labels but that is not visible maps to []; a part it never labels is absent.
     self.pid2name[pid] = (dataset, name); self.pid_ranges[dataset] = (first pid, last pid).
-    self.source[image_path] = the source dataset of the image (for PART_RADIUS).
     """
     CSV_DIR = ("Datasets", "Animal_Parts")
     DATASETS = ("AnimalWeb", "Animal_Pose", "DogFLW", "CUB-200-2011")  # loading order = pid block order
@@ -209,16 +208,17 @@ class Animal_Parts(object):
 
     # per source dataset, multiplier on the heatmap Gaussian sigma of each part (data/dataset_loader.py
     # ImageDataset_Parts: sigma = sigma_frac * the animal's keypoint extent (>= min_sigma) * PART_RADIUS[ds][part]).
-    # The extent is the face in the face-only datasets (AnimalWeb, DogFLW) but the whole body in Animal_Pose / CUB,
-    # and DogFLW / AnimalWeb mark outlines where the others mark single points, so one multiplier per part gave
-    # blobs 4x apart (Eyes: AnimalWeb 3.4 px vs CUB 13.5 px median in the 224 px output). These values bring the
-    # median sigma (224 px) to about Eyes 5, Mouth 6, Ear 8, Tail 8, Legs 7, Wings 12 in every dataset that labels
-    # the part; check with debug_parts/sigma_stats.py after changing them.
+    # Every dataset uses the original global multipliers (ImageDataset_Parts.PART_RADIUS: Eyes 2.0, Mouth 1.5,
+    # Ear 2.0, Tail 1.5, Legs 1.5, Wings 2.5), which trained well (90% pointing at 7f918c7). The per-dataset
+    # values tried after that (e.g. CUB Eyes 0.9) shrank CUB / Animal_Pose eye and beak regions below one
+    # 16 px patch. The only exception is AnimalWeb: its extent is the face, so its Eyes / Mouth blobs were the
+    # smallest of all (median sigma 3.4 / 2.6 px at 224 px with the original values); 4.5 brings them to about
+    # 8 px, a region of ~2 patches. Check with Datasets/VIZ_BODY_PARTS/debug_parts/sigma_stats.py after changing them.
     PART_RADIUS = {
-        "AnimalWeb":    {"Eyes": 3.0,  "Mouth": 3.5},
-        "Animal_Pose":  {"Eyes": 0.75, "Mouth": 0.95, "Ear": 1.2, "Tail": 1.3, "Legs": 1.15},
-        "DogFLW":       {"Eyes": 0.85, "Mouth": 1.0, "Ear": 1.35},
-        "CUB-200-2011": {"Eyes": 0.9, "Mouth": 1, "Tail": 1.5, "Legs": 1.0, "Wings": 1.8},
+        "AnimalWeb":    {"Eyes": 4.5, "Mouth": 4.5},
+        "Animal_Pose":  {"Eyes": 2.0, "Mouth": 1.5, "Ear": 2.0, "Tail": 1.5, "Legs": 1.5},
+        "DogFLW":       {"Eyes": 2.0, "Mouth": 1.5, "Ear": 2.0},
+        "CUB-200-2011": {"Eyes": 2.0, "Mouth": 1.5, "Tail": 1.5, "Legs": 1.5, "Wings": 2.5},
     }
 
     @staticmethod
@@ -255,7 +255,6 @@ class Animal_Parts(object):
     def _parse(self, root):
         self.train, self.test = [], []
         self.pid2name, self.pid_ranges = [], {}
-        self.source = {}  # image path -> source dataset
         loaders = {
             "AnimalWeb": self.process_animal_web,
             "Animal_Pose": self.process_animal_pose,
@@ -274,7 +273,6 @@ class Animal_Parts(object):
                 # image paths in the csv are relative to the dataset folder under the data root
                 splits.append([(os.path.join(root, name, img), n, parts) for img, n, parts in samples])
             train, test = self.assign_pids(name, *splits)
-            self.source.update((img, name) for img, _, _ in train + test)
             self.train.extend(train)
             self.test.extend(test)
 

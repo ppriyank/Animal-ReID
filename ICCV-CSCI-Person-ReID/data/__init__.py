@@ -190,8 +190,15 @@ def build_dataloader(config, local_rank=None, teacher_mode=None, eval_mode=None)
             kwargs['Parts'] = config.DATA.PARTS
             # heatmap blob size per source dataset (Animal_Parts.PART_RADIUS)
             kwargs['part_radius'] = dataset.PART_RADIUS
-            kwargs['sample_source'] = dataset.source
-            
+            # parts each source dataset annotates (a dataset property): presence loss only on those
+            kwargs['annotated_parts'] = {ds: set(groups) for ds, groups in dataset.PART_GROUPS.items()}
+            if config.DATA.SAMPLER == 'softmax_triplet_parts_id': 
+                # every batch covers every part (rare ones such as Wings); P x K identities as the default
+                train_sampler = DistributedPartIdentitySampler(
+                    dataset.train, num_instances=config.DATA.NUM_INSTANCES, seed=config.SOLVER.SEED,
+                    parts=config.DATA.PARTS,
+                    batch_size=config.DATA.BATCH_SIZE, 
+                    min_per_part=config.DATA.PART_SAMPLER_MIN_PER_PART)
             
     
     

@@ -37,3 +37,22 @@ def part_pointing(atten, heatmap, part_mask=None, region_thr=0.5, eps=1e-8):
 
 
 
+@torch.no_grad()
+def part_mass(atten, heatmap, part_mask=None, region_thr=0.5, eps=1e-8):
+    """Per-part 'mass on part' of a batch, as processor.eval_animals.heatmap_metrics: the share of a map's patch
+    attention that falls in the part region (max-pooled heatmap >= region_thr * its peak). Unlike pointing it
+    falls when the attention spreads over the image, even if the peak is right. A map with no attention mass
+    scores 0. atten (B, P, h, w) attention probabilities (need not sum to 1: renormalised over the patches),
+    heatmap (B, P, H, W), part_mask (B, P). Returns mean mass (P,) over the valid maps of each part and
+    present (P,) bool (part labelled and visible in at least one sample)."""
+    a = atten.detach().float().flatten(2).clamp(min=0)                                   # B, P, N
+    y = F.adaptive_max_pool2d(heatmap.float().to(a.device), atten.shape[-2:]).flatten(2)
+    peak = y.amax(-1, keepdim=True)
+    valid = peak.squeeze(-1) > 0
+    if part_mask is not None:
+        valid = valid & part_mask.to(device=a.device, dtype=torch.bool)
+    region = (y >= region_thr * peak) & (peak > 0)
+    total = a.sum(-1)
+    mass = (a * region).sum(-1) / total.clamp(min=eps)
+    mass = torch.where(total > eps, mass, torch.zeros_like(mass))                       # no attention: 0
+    return _part_means(torch.where(valid, mass, torch.zeros_like(mass)), valid)

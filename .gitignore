@@ -234,3 +234,5 @@ ENV/
 *.jpg
 
 
+
+*debug_parts*

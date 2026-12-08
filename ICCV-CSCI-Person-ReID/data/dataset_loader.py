@@ -523,9 +523,16 @@ class VideoDataset(Dataset):
 class ImageDataset_Parts(ImageDataset):
     """Returns the usual 6-tuple; the last slot is a dict instead of aux_info:
         {"heatmap": (P, H, W) float tensor in [0, 1], one channel per part in self.parts order,
-         "part_mask": (P,) bool tensor, True if the source dataset annotates that part}
-    A part the dataset annotates but that is not visible (empty list) gives an all-zero channel with
-    part_mask True (a true negative); a part the dataset never labels gives part_mask False (ignore it).
+         "part_mask": (P,) bool tensor, part visible in the augmented image (heatmap_exists in train / eval,
+                      also the presence classifier's label): the part has annotated points and its heatmap
+                      peak after the transform is >= visible_thr, so a part whose annotation is cropped out
+                      or erased by RandomErasing is False (only a faint blob tail left counts as erased),
+         "presence_mask": (P,) bool tensor, a property of the image's source dataset only, not of the image or
+                          its annotations: True if that dataset annotates the part (annotated_parts[source],
+                          from Animal_Parts.PART_GROUPS, e.g. Wings only in CUB). The presence loss is computed
+                          there with label part_mask (not annotated / erased / cropped out -> label 0); a part
+                          its dataset never annotates is left out}
+    A part with no annotated points (not visible, or never labelled by the dataset) gives an all-zero channel.
     Samples come from Animal_Parts: parts = {part: [(kind, animal, (n, 2) array of (x, y)), ...]} with
     kind "point" / "chain" / "polygon"; each shape becomes a Gaussian blob of the distance to it, drawn by
     Datasets/VIZ_BODY_PARTS/utils.py (gaussian_from_shape).
@@ -535,7 +542,7 @@ class ImageDataset_Parts(ImageDataset):
     # default per-part multiplier on the heatmap Gaussian sigma (spread); parts not listed use 1.0.
     # Parts marked by one or two points that stand for a larger area get a wider spread
     # (one point per wing in CUB, ear base points in Animal-Pose, tail base only).
-    # Animal_Parts overrides it per source dataset (Animal_Parts.PART_RADIUS, passed with sample_source).
+    # Animal_Parts overrides it per source dataset (Animal_Parts.PART_RADIUS, passed as part_radius).
     PART_RADIUS = {
         "Eyes":  2.0,
         "Mouth": 1.5,
@@ -545,26 +552,27 @@ class ImageDataset_Parts(ImageDataset):
         "Wings": 2.5,
     }
 
-    def __init__(self, Parts=None, sigma_frac=0.05, min_sigma=4.0, part_radius=None, sample_source=None,
-                 transform=None, **kwargs ):
+    def __init__(self, Parts=None, sigma_frac=0.05, min_sigma=4.0, part_radius=None,
+                 annotated_parts=None, visible_thr=0.5, transform=None, **kwargs ):
         # self.parts = [ "Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings" ]
         self.parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order
         self.sigma_frac = sigma_frac  # Gaussian sigma as a fraction of the keypoint extent (animal size)
         self.min_sigma = min_sigma    # in image pixels, so tiny parts still cover a few pixels
-        # part_radius overrides some or all of PART_RADIUS: {part: r} for every sample, e.g. {"Wings": 3.0}, or,
-        # with sample_source (image path -> source dataset, Animal_Parts.source), {dataset: {part: r}}
-        # (Animal_Parts.PART_RADIUS); images of a dataset not listed use PART_RADIUS
-        self.sample_source = sample_source
-        if sample_source is None:
-            self.part_radius = {**self.PART_RADIUS, **(part_radius or {})}
-        else:
-            self.part_radius = {ds: {**self.PART_RADIUS, **r} for ds, r in (part_radius or {}).items()}
+        # {source dataset: set of parts it annotates} (Animal_Parts.PART_GROUPS): gives presence_mask; its keys
+        # are the dataset names, found in each image path (source_of)
+        assert annotated_parts is not None, "ImageDataset_Parts needs annotated_parts (see data/__init__.py)"
+        self.annotated_parts = annotated_parts
+        self.visible_thr = visible_thr  # heatmap peak (1 at the keypoints) a part needs after the transform
+        # part_radius: {dataset: {part: r}} (Animal_Parts.PART_RADIUS), overriding some or all of PART_RADIUS
+        # for that dataset's images; images of a dataset not listed use PART_RADIUS
+        self.part_radius = {ds: {**self.PART_RADIUS, **r} for ds, r in (part_radius or {}).items()}
         
         # heatmaps replay the image's transform (same seed) without Normalize; RandomErasing is replayed too
         # but fills with 0, so an erased part loses its target there (fully erased -> all-zero heatmap ->
         # left out of the part losses) instead of asking the model to attend to the grey box
         self.heatmap_transform = T.Compose([self._zero_fill(t) for t in transform.transforms
-                                            if not isinstance(t, T.Normalize)])
+                                               if not isinstance(t, T.Normalize)])
+
         super().__init__(transform=transform, **kwargs)
         # self.__getitem__( 0, viz=True )
         # self.__getitem__( 10000, viz=True )
@@ -578,11 +586,21 @@ class ImageDataset_Parts(ImageDataset):
             t.mean = [0.0] * len(t.mean)
         return t
 
-    def radius_of(self, img_path=None):
-        """{part: sigma multiplier} for the image (its source dataset's, with sample_source)."""
-        if self.sample_source is None:
-            return self.part_radius
-        return self.part_radius.get(self.sample_source.get(img_path), self.PART_RADIUS)
+    def source_of(self, img_path):
+        """Source dataset of an image: Animal_Parts paths are <root>/<dataset>/<image path in the dataset>, so
+        the last path component that is a dataset name (annotated_parts' keys)."""
+        for part in reversed(os.path.normpath(img_path).split(os.sep)):
+            if part in self.annotated_parts:
+                return part
+        raise ValueError(f"no dataset name of {sorted(self.annotated_parts)} in the image path {img_path}")
+
+    def dataset_parts(self, img_path):
+        """Parts the image's source dataset annotates: a dataset property, independent of the image's labels."""
+        return self.annotated_parts[self.source_of(img_path)]
+
+    def radius_of(self, img_path):
+        """{part: sigma multiplier} for the image (its source dataset's)."""
+        return self.part_radius.get(self.source_of(img_path), self.PART_RADIUS)
 
     def generate_heatmap(self, img, _parts, img_path=None):
         """img: PIL image; _parts: {part: [(kind, animal, (n, 2) points), ...]} in img pixels.
@@ -632,9 +650,8 @@ class ImageDataset_Parts(ImageDataset):
         cloth_id_batch = torch.tensor(clothes_id, dtype=torch.int64)
 
         heatmaps = self.generate_heatmap(img, _parts, img_path)  # P 3-channel PIL images
-        part_mask = torch.tensor([p in _parts for p in self.parts])
-        
-        
+        presence_mask = torch.tensor([p in self.dataset_parts(img_path) for p in self.parts])
+
         seed = random.randint(0, 2**31 - 1)  # new draw per sample, replayed for every heatmap
         set_seed(seed)
         img = self.transform(img)
@@ -644,10 +661,14 @@ class ImageDataset_Parts(ImageDataset):
                 set_seed(seed)
                 done[id(hm)] = self.heatmap_transform(hm)[:1]
         heatmap = torch.cat([done[id(hm)] for hm in heatmaps], 0)
+        # visible after the transform: annotated (non-zero heatmap only then) and the keypoints survived the
+        # crop / RandomErasing (the heatmap transform replays them; erasing fills 0)
+        part_mask = heatmap.flatten(1).amax(1) >= self.visible_thr
+
         if viz:
             save_image(overlay_heatmap(img, heatmap, part_mask, PART_COLORS=self.PART_COLORS), "temp2.png")
         
-        meta = {"heatmap": heatmap, "part_mask": part_mask}
+        meta = {"heatmap": heatmap, "part_mask": part_mask, "presence_mask": presence_mask}
         if self.return_index:
             return img, pid,camid, clothes_id,cloth_id_batch, meta, index
         return img, pid,camid, clothes_id,cloth_id_batch, meta

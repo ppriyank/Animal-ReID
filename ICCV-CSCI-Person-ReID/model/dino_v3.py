@@ -406,10 +406,14 @@ class DinoV3_Parts(DinoV3):
     # part attentino is averaged across  `top_k_atten` blocks
 
     Parts_score (P,): learnable logit per part; sigmoid(Parts_score) is trained (loss.custom_loss.Part_Score_Loss)
-    towards the part's pointing hit rate, and part_score_weights turns it into the per-part weight of every part
+    towards the part's mass on part, and part_score_weights turns it into the per-part weight of every part
     loss (well localised -> high score -> low weight).
 
-    train: (cls_score, feat, part_feats, part_log_atten, part_score)    eval: part_atten (= exp(part_log_atten))
+    Parts_presence: one binary classifier per part on its part token, logit of "part present in the image"
+    (trained with BCE against heatmap_exists = meta['part_mask'], masked by meta['presence_mask']).
+
+    train: (cls_score, feat, part_feats, part_log_atten, part_score, part_presence_logits)
+    eval: part_atten (= exp(part_log_atten))
     """
     def __init__(self, Parts=None, top_k_atten=1, parts_score_lr=1e-2, **kwargs):
         
@@ -428,6 +432,8 @@ class DinoV3_Parts(DinoV3):
         trunc_normal_(self.Parts, std=.02)
         # 0 logits = score 0.5 = equal weights at the start
         self.Parts_score = nn.Parameter(torch.zeros(self.num_parts))
+        # per-part binary presence classifier: part p's token -> 1 logit (part present / absent)
+        self.Parts_presence = nn.ModuleList([nn.Linear(self.embed_dim, 1) for _ in range(self.num_parts)])
 
         n_blocks = len(self.blocks)
         for i, blk in enumerate(self.blocks):
@@ -468,21 +474,31 @@ class DinoV3_Parts(DinoV3):
         parts = self.head_drop(parts)
         return parts 
 
+    def part_presence(self, parts):
+        """parts: B x P x D part features -> B x P presence logits (one independent classifier per part)."""
+        return torch.cat([clf(parts[:, p]) for p, clf in enumerate(self.Parts_presence)], dim=1)
+
     def forward(self, x, cloth_id=None):
         x, Atten = self.forward_features(x, cloth_id)
         Parts_log_attention = self.part_attention(Atten)               # B, P, H, W (log)
 
         parts = self.forward_part_heads(x)
+        presence_logits = self.part_presence(parts)                     # B, P
         if self.spatial_avg:
             feat = self.forward_spatial_head(x, pre_logits=True)
         else:
             feat = self.forward_head(x, pre_logits=True)
         
         if not self.training:
-            return Parts_log_attention.exp()                            # attention probabilities
+            return Parts_log_attention.exp(), presence_logits                            # attention probabilities
         # train: log attention, so the part losses keep a gradient where the softmax underflows to 0
         # Parts_score returned through forward (clone: in the graph) so DDP (find_unused_parameters=True) sees it as used
-        return self.head(feat), feat, parts, Parts_log_attention, self.Parts_score.clone()
+
+        # presence-weighted mean over parts: divide by the total gate, not P, so absent parts (gate ~0) do not
+        # dilute the present ones; clamp(min=1) lets the part term fade out when (almost) no part is present
+        gate = presence_logits.detach().float().sigmoid().unsqueeze(-1)             # B, P, 1
+        feat = feat + (parts * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+        return self.head(feat), feat, parts, Parts_log_attention, self.Parts_score.clone(), presence_logits
 
 
 

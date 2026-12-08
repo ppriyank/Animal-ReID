@@ -126,7 +126,11 @@ _C.DATA.NUM_INSTANCES = 2 #8
 # Batch size during testing
 _C.DATA.TEST_BATCH = 128
 # Data sampling strategy
-_C.DATA.SAMPLER = 'softmax_triplet'
+_C.DATA.SAMPLER = 'softmax_triplet'   # also picks the loss in loss/make_loss.py
+# Animal_Parts only: 'softmax_triplet_parts_id' trains with data.samplers.DistributedPartIdentitySampler (every
+# batch covers every part in DATA.PARTS) instead of DistributedRandomIdentitySampler. Needs DATA.BATCH_SIZE a
+# multiple of DATA.NUM_INSTANCES, with BATCH_SIZE / NUM_INSTANCES >= len(DATA.PARTS) (6 parts, K 4: 24, 28, 32, ...)
+_C.DATA.PART_SAMPLER_MIN_PER_PART = 4   # target images per batch showing each part
 # Extract data containing attributes during data processing, options: 'True', 'False'
 _C.DATA.AUX_INFO = True
 # Filename containing attributes
@@ -197,8 +201,11 @@ _C.SOLVER.CENTER_LOSS_WEIGHT = 0.0005
 # Settings of weight decay
 _C.SOLVER.WEIGHT_DECAY = 0.05
 _C.SOLVER.WEIGHT_DECAY_BIAS = 0.05
-# max global grad norm (after AMP unscale) in train_w_parts; <= 0 disables clipping
-_C.SOLVER.CLIP_GRAD = 1.0
+# max global grad norm (after AMP unscale) in train_w_parts; <= 0 disables clipping (norm still logged).
+# Off by default: pre-clip norms are ~8-30, so a clip of 1.0 shrank every step 8-30x and the model barely trained
+# (with SGD, weight decay is applied after the clip and dominated the update). If spikes need taming, use a
+# spike-only value well above the logged mean norm (e.g. 50-100).
+_C.SOLVER.CLIP_GRAD = 0.0
 
 # decay rate of learning rate
 _C.SOLVER.GAMMA = 0.1
@@ -258,6 +265,7 @@ _C.TRAIN.PART_KL_WT = 1.0     # Part_KL_Loss
 _C.TRAIN.PART_FOCAL_WT = 1.0  # Part_Focal_Loss
 _C.TRAIN.PART_DIV_WT = 1.0  # Part_Divergence Loss
 _C.TRAIN.PART_DRAIN_WT = 1.0     # Part_Drain_Loss: visible part's attention leaking to cls / register tokens
+_C.TRAIN.PART_PRESENCE_WT = 1.0  # BCE of the per-part presence classifiers (DinoV3_Parts) vs heatmap_exists
 _C.TRAIN.PART_DRAIN_MASS = 0.5   # no drain penalty while at least this share of attention is on the patches
 _C.MODEL.TOP_K = 1  
 
@@ -266,7 +274,7 @@ _C.TRAIN.JS_DIV = False
 _C.TRAIN.JS_KL_GRAD = 0.1  # JS_DIV only: adds 0.1 * grad KL so a saturated JS (map off the heatmap) still learns; 0 = plain JS
 _C.TRAIN.PART_KL_SMOOTH = 0.2
 # learnable per-part score (DinoV3_Parts.Parts_score) weighting Part_KL / Part_Focal per part:
-# weight = (1 - sigmoid(score))^GAMMA, score trained towards the part's batch pointing hit rate; better localised -> lower weight
+# weight = (1 - sigmoid(score))^GAMMA, score trained towards the part's batch mass on part; better localised -> lower weight
 _C.TRAIN.PART_SCORE_WT = 1.0     # weight of the score's own BCE loss; 0 = off (equal part weights)
 _C.TRAIN.PART_SCORE_GAMMA = 2.0  # sharpness of the weighting; 0 = equal weights (score still trained)
 _C.TRAIN.PART_SCORE_LR = 1e-2    # constant Adam lr of Parts_score (own optimizer, not grad-clipped)
