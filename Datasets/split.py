@@ -60,8 +60,10 @@ import random
 import sys
 from collections import Counter, defaultdict
 
+from PIL import Image
+
 # Landmark_points / PART_GROUPS come from the VIZ_BODY_PARTS scripts so the splits stay in sync with them
-_PARTS_VIZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VIZ_BODY_PARTS")
+_PARTS_VIZ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Animal_Parts", "VIZ_BODY_PARTS")
 sys.path.insert(0, _PARTS_VIZ)  # the VIZ_BODY_PARTS scripts import their sibling utils.py
 
 
@@ -174,6 +176,12 @@ def animal_pose_path(index, name, species):
 # Animal_Pose keypoints that mark no body part on their own (throat, withers): an image whose only
 # visible keypoints are these has nothing to localise, and is dropped with the unlabelled ones
 ANIMAL_POSE_NECK_IDS = (18, 19)
+# Animal_Pose visible keypoints more than this many px outside their image are labelling errors (e.g. Tail at
+# x = 475 in a 360 px wide photo) and are dropped (v = 0)
+ANIMAL_POSE_OUTSIDE_TOL = 2.0
+# Animal_Pose photos left out whole: 2011_002938.jpg has the left dog's whole face (eyes, nose, ears) at one
+# point outside the image
+ANIMAL_POSE_EXCLUDE = {"VOCtrainval_25-May-2011/JPEGImages/2011_002938.jpg"}
 
 
 def animal_pose(d):
@@ -182,7 +190,7 @@ def animal_pose(d):
     data = json.load(open(os.path.join(d, "keypoints.json")))
     cats = {c["id"]: c["name"] for c in data["categories"]}
     index = animal_pose_index(d)
-    out, ambiguous, labelled = [], 0, set()
+    out, ambiguous, labelled, n_outside, sizes = [], 0, set(), 0, {}
     for a in data["annotations"]:
         name = data["images"][str(a["image_id"])]
         sp = cats[a["category_id"]]
@@ -190,7 +198,16 @@ def animal_pose(d):
         if path is None:
             ambiguous += len(index.get(name, [])) > 1
             continue
+        if path in ANIMAL_POSE_EXCLUDE:
+            continue
         labelled.add(path)
+        if path not in sizes:
+            with Image.open(os.path.join(d, path)) as im:
+                sizes[path] = im.size
+        W, H, t = *sizes[path], ANIMAL_POSE_OUTSIDE_TOL
+        outside = [k[2] > 0 and not (-t <= k[0] <= W + t and -t <= k[1] <= H + t) for k in a["keypoints"]]
+        n_outside += sum(outside)
+        a["keypoints"] = [[k[0], k[1], 0] if o else k for k, o in zip(a["keypoints"], outside)]
         if not any(k[2] > 0 for k in a["keypoints"]):  # boxed but never labelled
             continue
         # id = the image (path without extension), so equal file names in two folders stay distinct
@@ -201,6 +218,8 @@ def animal_pose(d):
         out.append(r)
     if ambiguous:
         print(f"  Animal_Pose: skipped {ambiguous} annotations whose file name matches several folders")
+    print(f"  Animal_Pose: excluded {len(ANIMAL_POSE_EXCLUDE)} photos, dropped {n_outside} visible keypoints more "
+          f"than {ANIMAL_POSE_OUTSIDE_TOL:g} px outside their image")
     # an image is kept only if one of its animals has a visible keypoint outside the neck
     keep = defaultdict(bool)
     for r in out:

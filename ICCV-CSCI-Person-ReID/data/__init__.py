@@ -192,6 +192,8 @@ def build_dataloader(config, local_rank=None, teacher_mode=None, eval_mode=None)
             kwargs['part_radius'] = dataset.PART_RADIUS
             # parts each source dataset annotates (a dataset property): presence loss only on those
             kwargs['annotated_parts'] = {ds: set(groups) for ds, groups in dataset.PART_GROUPS.items()}
+            # plus parts its images cannot show (e.g. Wings outside CUB and the AnimalWeb penguins): label 0
+            kwargs['absent_parts'] = dataset.ABSENT_PARTS
             if config.DATA.SAMPLER == 'softmax_triplet_parts_id': 
                 # every batch covers every part (rare ones such as Wings); P x K identities as the default
                 train_sampler = DistributedPartIdentitySampler(

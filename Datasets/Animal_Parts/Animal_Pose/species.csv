@@ -1,6 +1,6 @@
 species,train_ids,test_ids,train_imgs,test_imgs,train_frac
 cat,1099,177,1099,177,0.861
 cow,327,198,327,198,0.623
-dog,1308,200,1308,200,0.867
+dog,1307,200,1307,200,0.867
 horse,519,200,519,200,0.722
 sheep,351,198,351,198,0.639

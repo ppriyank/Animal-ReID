@@ -1,10 +1,10 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_60
+#SBATCH --job-name=M_85
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
-#SBATCH -C gmem48 --gres=gpu:2 --mem-per-cpu=6G 
+#SBATCH -C gmem24 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
 #SBATCH -p gpu --qos=day
 
@@ -121,10 +121,11 @@ TRAIN_step_FN=train_w_parts
 BATCH=48                # images per GPU (global batch = BATCH * NUM_GPU)
 NUM_INSTANCES=4         # images per identity in a batch -> BATCH/NUM_INSTANCES ids per GPU
 WARMUP=5
+LOG=200
 # 4e-5 = LR of the 1-GPU run Dv3-Parts-2-1244. SGD + DDP (grads averaged) -> scaled linearly with NUM_GPU in TRAIN()
 BASE_LR=4e-5
 (( BATCH % NUM_INSTANCES == 0 )) || { echo "BATCH ($BATCH) must be divisible by NUM_INSTANCES ($NUM_INSTANCES)"; exit 1; }
-SOLVER_ARGS="DATA.BATCH_SIZE $BATCH DATA.NUM_INSTANCES $NUM_INSTANCES SOLVER.WARMUP_EPOCHS $WARMUP TRAIN.PART_DRAIN_WT 0.01"
+SOLVER_ARGS="DATA.BATCH_SIZE $BATCH DATA.NUM_INSTANCES $NUM_INSTANCES SOLVER.WARMUP_EPOCHS $WARMUP TRAIN.PART_DRAIN_WT 0.01 SOLVER.LOG_PERIOD $LOG"
 
 
 
@@ -160,37 +161,66 @@ TRAIN() {
     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt
 }
 
-# ######### no KL loss    
-# NAME=Dv3-Parts-NoKL
-# TRAIN $NAME "TRAIN.PART_KL_WT 0.0 " 
+
+
+# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-3-1244.txt
+# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-JS-1244.txt
+# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-No_PtScore-1244.txt
+# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-No-CE_Smo_Div-1244.txt
+
+# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-No-CE_Smo-1244.txt
+# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-NoDiv-1244.txt
+# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-NoCE-1244.txt
+# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-NoDrain-1244.txt
+# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-Sampled-1244.txt
+
+
+
+
+
+
+
+
+
+
+
+
+
+# ######### vanilla
+# NAME=Dv3-Parts 
+# TRAIN $NAME "" 
+# EVAL $NAME
+
+# ######### vanilla
+# NAME=Dv3-Parts-Sampled 
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id " 
+# EVAL $NAME
+
+
+# ######### No Smoothing
+# NAME=Dv3-Parts-NoSmo 
+# TRAIN $NAME "TRAIN.PART_KL_SMOOTH 0.0 "
 # EVAL $NAME 
 
-# ######### no Focal Loss 
-# NAME=Dv3-Parts-NoFocal
-# TRAIN $NAME "TRAIN.PART_FOCAL_WT 0.0 " 
-# EVAL $NAME 
-                
+# ######### last 3 layers of mean attention 
+# NAME=Dv3-Parts-3
+# TRAIN $NAME "MODEL.TOP_K 3 "
+# EVAL $NAME "MODEL.TOP_K 3 "
+        
+# ######### no parts score + Sampling     
+# NAME=Dv3-Parts-No_PtScore_Sampled
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 "
+# EVAL $NAME
+     
 # ######### JS Div loss
 # NAME=Dv3-Parts-JS
 # TRAIN $NAME "TRAIN.JS_DIV True " 
 # EVAL $NAME 
 
-
-
-
-######### vanilla
-NAME=Dv3-Parts 
-TRAIN $NAME "" 
-EVAL $NAME
-
-######### vanilla
-NAME=Dv3-Parts-Sampled 
-TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id " 
-EVAL $NAME
-
-
-
-
+# ######### no parts score     
+# NAME=Dv3-Parts-No_PtScore
+# TRAIN $NAME "TRAIN.PART_SCORE_WT 0.0"
+# EVAL $NAME
 
 
 
@@ -200,30 +230,31 @@ EVAL $NAME
 # TRAIN $NAME "TRAIN.PART_DIV_WT 0.0"
 # EVAL $NAME
 
-# ######### last 3 layers of mean attention 
-# NAME=Dv3-Parts-3
-# TRAIN $NAME "MODEL.TOP_K 3 "
-# EVAL $NAME "MODEL.TOP_K 3 "
-        
-# ######### last 6 layers of mean attention 
-# NAME=Dv3-Parts-6
-# TRAIN $NAME "MODEL.TOP_K 6 " 
-# EVAL $NAME "MODEL.TOP_K 6 "
 
-# ######### No Smoothing
-# NAME=Dv3-Parts-NoSmo 
-# TRAIN $NAME "TRAIN.PART_KL_SMOOTH 0.0 "
-# EVAL $NAME 
+
+
+# ######### no diverse loss    
+# NAME=Dv3-Parts-NoDrain
+# TRAIN $NAME "TRAIN.PART_DRAIN_WT 0.0"
+# EVAL $NAME
 
 # ######### No CE 
 # NAME=Dv3-Parts-NoCE 
 # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 " 
 # EVAL $NAME 
 
+
+
+
+
+
+
+
 # ######### No CE - No smooth 
 # NAME=Dv3-Parts-No-CE_Smo
 # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 "
 # EVAL $NAME 
+
 
 # ######### No CE - No smooth - very small Diversity loss
 # NAME=Dv3-Parts-No-CE_Smo_Div
@@ -231,14 +262,21 @@ EVAL $NAME
 # EVAL $NAME 
 
 
-
+   
+######### no parts score + Sampling     
+NAME=Dv3-Parts-No_PtScore_Smooth_CE_Sampled
+TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
+EVAL $NAME
 
 
 # Diverse_Loss(atten)
 # Whether feat + feat_parts.mean(1) helps ReID
 # Design transofrmer removing class / register token draining completely ... loss funciton in model design 
-
-
+# Design transofrmer one spatial patch can belong to only one parts class token 
+# Row 4 visualization is much sharper than row 2
+# animals ReID dataset dumping of body parts
+# freeze and LoRA + ReID 
+# Dv3-Parts-No_PtScore_Sampled + No smoothin + No CE + 
 
 
 
@@ -265,7 +303,7 @@ EVAL $NAME
 
 
 # srun --pty bash 
-rsync -a ucf_output/* ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
+rsync -a ~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/* ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
 rsync -r ~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/ ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/
 
 

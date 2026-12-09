@@ -1,5 +1,5 @@
 {
-"pid_ranges": {"AnimalWeb": [0, 349], "Animal_Pose": [350, 4926], "DogFLW": [4927, 5046], "CUB-200-2011": [5047, 5246]},
+"pid_ranges": {"AnimalWeb": [0, 349], "Animal_Pose": [350, 4925], "DogFLW": [4926, 5045], "CUB-200-2011": [5046, 5245]},
 "pid2name": [
 ["AnimalWeb", "aardvark"],
 ["AnimalWeb", "aardwolf"],
@@ -3453,7 +3453,6 @@
 ["Animal_Pose", "dog2011002900"],
 ["Animal_Pose", "dog2011002908"],
 ["Animal_Pose", "dog2011002911"],
-["Animal_Pose", "dog2011002938"],
 ["Animal_Pose", "dog2011003010"],
 ["Animal_Pose", "dog2011003098"],
 ["Animal_Pose", "dog2011003151"],

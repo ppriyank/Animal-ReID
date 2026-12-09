@@ -209,10 +209,12 @@ def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, 
     torch.cuda.synchronize()
     output = logger.info
 
-    dump_path = None
+    dump_path, dump_every = None, None 
     if dump:
         dump_path = os.path.join(cfg.OUTPUT_DIR, f"heatmaps_epoch{epoch}.png")
-    sums, counts, presence, parts = extract_img_heatmaps(model, val_loader, device=device, cfg=cfg, dump=dump_path)
+        dump_every = int(len(val_loader) // 4 )
+
+    sums, counts, presence, parts = extract_img_heatmaps(model, val_loader, device=device, cfg=cfg, dump=dump_path, dump_every=dump_every)
     # NaN where a metric has no defined value (e.g. AUC when the part region covers every patch), never 0
     nan = torch.tensor(float("nan"), dtype=sums.dtype, device=sums.device)
     per_part = torch.where(counts > 0, sums / counts.clamp(min=1), nan).cpu()
@@ -223,30 +225,30 @@ def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, 
     part_mean = torch.nanmean(per_part, dim=0)
 
     if not dist.is_initialized() or dist.get_rank() == 0:
-        col = {"pointing": "Pointing", "chance": "(chance)", "mass_on_part": "Mass on part",
-               "auc": "AUC", "cc": "CC", "js": "JS (lower)", "no_attention": "No attention"}
-        head = f"{'Part':10}{'# maps':>8}" + "".join(f"{col[k]:>14}" for k in HEATMAP_METRICS)
-        fmt = lambda v, k: f"{'-':>14}" if math.isnan(v) else (f"{v:>14.3f}" if k in ("cc", "js") else f"{v:>14.1%}")
-        output(f"Part attention vs ground-truth heatmaps : {cfg.DATA.DATASET} ---------------------------------")
-        output(head)
+        # one row per part: attention vs ground-truth heatmap | presence classifier accuracy on the present maps
+        # (share of the maps where the part is present that the classifier calls present: logit > 0)
+        col = {"pointing": "Pointing", "chance": "(chance)", "mass_on_part": "Mass-Part",
+               "auc": "AUC", "cc": "CC", "js": "JS (low)", "no_attention": "No attn"}
+        w = lambda h: max(len(h), 6) + 2                                    # column width: header + 2 spaces
+        fmt = lambda v, k: (f"{'-':>{w(col[k])}}" if math.isnan(v) else
+                            (f"{v:>{w(col[k])}.3f}" if k in ("cc", "js") else f"{v:>{w(col[k])}.1%}"))
+        acc_h = "Acc present"
+        acc_fmt = lambda v: f"{'-':>{w(acc_h)}}" if math.isnan(v) else f"{v:>{w(acc_h)}.1%}"
+        acc_present = lambda c: c[0].item() / (c[0] + c[1]).item() if (c[0] + c[1]) > 0 else float("nan")  # TP / (TP + FN)
+
+        def row(name, n, hm, acc):
+            return (f"{name:10}{n:>8}" + "".join(fmt(hm[j].item(), k) for j, k in enumerate(HEATMAP_METRICS))
+                    + " |" + acc_fmt(acc))
+
+        output(f"Part attention vs ground-truth heatmaps | part presence classifier : {cfg.DATA.DATASET} ------------------")
+        output(f"{'Part':10}{'# maps':>8}" + "".join(f"{col[k]:>{w(col[k])}}" for k in HEATMAP_METRICS) + " |" + f"{acc_h:>{w(acc_h)}}")
+        accs = [acc_present(presence[i]) for i in range(len(parts))]
         for i, name in enumerate(parts):
-            output(f"{name:10}{int(n_maps[i]):>8}" + "".join(fmt(per_part[i, j].item(), k) for j, k in enumerate(HEATMAP_METRICS)))
-        output(f"{'All':10}{int(n_maps.sum()):>8}" + "".join(fmt(overall[j].item(), k) for j, k in enumerate(HEATMAP_METRICS)))
-        output(f"{'Part-mean':10}{int(n_maps.sum()):>8}" + "".join(fmt(part_mean[j].item(), k) for j, k in enumerate(HEATMAP_METRICS)))
-        # presence classifier: accuracy, recall on present / absent images, balanced accuracy (mean of the two)
-        output(f"Part presence classifier (logit > 0 vs heatmap_exists) : {cfg.DATA.DATASET} --------------------")
-        output(f"{'Part':10}{'# present':>10}{'# absent':>10}{'Accuracy':>12}{'Recall+':>12}{'Recall-':>12}{'Bal. acc':>12}")
-        pct = lambda v: f"{'-':>12}" if math.isnan(v) else f"{v:>12.1%}"
-        div = lambda a, b: a / b if b > 0 else float("nan")
-        def presence_row(name, c):
-            tp, fn, fp, tn = c.tolist()
-            rp, rn = div(tp, tp + fn), div(tn, tn + fp)
-            bal = float("nan") if math.isnan(rp) or math.isnan(rn) else (rp + rn) / 2
-            output(f"{name:10}{int(tp + fn):>10}{int(fp + tn):>10}" + pct(div(tp + tn, tp + fn + fp + tn))
-                   + pct(rp) + pct(rn) + pct(bal))
-        for i, name in enumerate(parts):
-            presence_row(name, presence[i])
-        presence_row("All", presence.sum(0))
+            output(row(name, int(n_maps[i]), per_part[i], accs[i]))
+        output(row("All", int(n_maps.sum()), overall, acc_present(presence.sum(0))))
+        # part-balanced: plain mean over the parts (NaN parts left out)
+        valid_accs = [a for a in accs if not math.isnan(a)]
+        output(row("Part-mean", int(n_maps.sum()), part_mean, sum(valid_accs) / len(valid_accs) if valid_accs else float("nan")))
         output(f"time {time.time() - since:.0f}s ------------------------------------------------------------------------------------")
 
     # NaN if undefined: eval_step's comparisons (rank1 > best, rank1 + drop < best) are False for NaN, so an

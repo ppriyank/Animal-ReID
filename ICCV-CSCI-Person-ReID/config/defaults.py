@@ -260,6 +260,10 @@ _C.MODEL.LORA = None
 
 
 _C.DATA.PARTS = ["Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings"]
+# optional per-shape heatmap sigmas (Datasets/Animal_Parts/part_sigma.json from Datasets/Animal_Parts/
+# make_part_targets.py, rule Datasets/Animal_Parts/adaptive_sigma.py RECOMMENDED); "" = sigma_frac *
+# animal extent * Animal_Parts.PART_RADIUS
+_C.DATA.PART_SIGMA_FILE = ""
 # train_w_parts: weights of the part attention vs heatmap losses (loss/custom_loss.py)
 _C.TRAIN.PART_KL_WT = 1.0     # Part_KL_Loss
 _C.TRAIN.PART_FOCAL_WT = 1.0  # Part_Focal_Loss

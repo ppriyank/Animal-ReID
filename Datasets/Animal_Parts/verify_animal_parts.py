@@ -24,6 +24,8 @@ import pandas as pd
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))  # Datasets/, for verify.py and verify_helper.py
 import verify as V  # noqa: E402
+import split as S  # noqa: E402  (Animal_Pose photo exclusions and out-of-image keypoints)
+from PIL import Image  # noqa: E402
 
 DATASETS = ("AnimalWeb", "Animal_Pose", "DogFLW", "CUB-200-2011")
 PARTS = ("Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings")
@@ -158,13 +160,18 @@ def check_raw(splits_rows, name, root):
     rel = lambda img: img.split("/", 1)[1]  # data-root path -> dataset-folder path, as verify.py uses
     ids = EXPECTED_IDS[name]
 
-    def visible(kpts, id_list):
+    def visible(kpts, id_list, size=None):
+        # size (W, H): also drop points more than S.ANIMAL_POSE_OUTSIDE_TOL px outside the image (Animal_Pose)
         out = []
         for i in id_list:
             k = kpts[i - 1]
             x, y = float(k[0]), float(k[1])
             if not (np.isfinite(x) and np.isfinite(y)) or (len(k) > 2 and float(k[2]) <= 0):
                 continue
+            if size is not None:
+                (W, H), t = size, S.ANIMAL_POSE_OUTSIDE_TOL
+                if not (-t <= x <= W + t and -t <= y <= H + t):
+                    continue
             out.append((x, y))
         return out
 
@@ -193,7 +200,8 @@ def check_raw(splits_rows, name, root):
         raw_fn, keys, _ = V._animal_pose_lookup(ds)
         per_img = defaultdict(list)
         for img, bbox in keys:
-            per_img[img].append(raw_fn({"image": img, "bbox": bbox}))
+            if img not in S.ANIMAL_POSE_EXCLUDE:  # left out whole by split.py
+                per_img[img].append(raw_fn({"image": img, "bbox": bbox}))
         imgs = sorted(per_img)
         with ThreadPoolExecutor(16) as ex:
             digests = dict(zip(imgs, ex.map(lambda f: V._md5(os.path.join(ds, f)), imgs)))
@@ -205,7 +213,9 @@ def check_raw(splits_rows, name, root):
         for g in photos.values():
             if len(g) > 1:  # stored under several file names: dropped by the split
                 continue
-            exp = {p: [pt for k in per_img[g[0]] for pt in visible(k, i)] for p, i in ids.items()}
+            with Image.open(os.path.join(ds, g[0])) as im:
+                size = im.size
+            exp = {p: [pt for k in per_img[g[0]] for pt in visible(k, i, size)] for p, i in ids.items()}
             if any(exp.values()):  # the build drops photos with no visible point in any part
                 expected[f"Animal_Pose/{g[0]}"] = exp
             else:

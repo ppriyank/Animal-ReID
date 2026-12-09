@@ -527,11 +527,13 @@ class ImageDataset_Parts(ImageDataset):
                       also the presence classifier's label): the part has annotated points and its heatmap
                       peak after the transform is >= visible_thr, so a part whose annotation is cropped out
                       or erased by RandomErasing is False (only a faint blob tail left counts as erased),
-         "presence_mask": (P,) bool tensor, a property of the image's source dataset only, not of the image or
-                          its annotations: True if that dataset annotates the part (annotated_parts[source],
-                          from Animal_Parts.PART_GROUPS, e.g. Wings only in CUB). The presence loss is computed
-                          there with label part_mask (not annotated / erased / cropped out -> label 0); a part
-                          its dataset never annotates is left out}
+         "presence_mask": (P,) bool tensor, the part's presence label is known, from the image's source dataset
+                          (and file name), not its annotations: True if that dataset annotates the part
+                          (annotated_parts[source], from Animal_Parts.PART_GROUPS, e.g. Wings only in CUB) or
+                          the image cannot show it (absent_parts, Animal_Parts.ABSENT_PARTS, e.g. Wings in
+                          DogFLW and non-penguin AnimalWeb: no heatmap, so label 0). The presence loss is
+                          computed there with label part_mask (not annotated / erased / cropped out -> label 0);
+                          elsewhere (e.g. Wings of an AnimalWeb penguin) it is left out}
     A part with no annotated points (not visible, or never labelled by the dataset) gives an all-zero channel.
     Samples come from Animal_Parts: parts = {part: [(kind, animal, (n, 2) array of (x, y)), ...]} with
     kind "point" / "chain" / "polygon"; each shape becomes a Gaussian blob of the distance to it, drawn by
@@ -553,7 +555,7 @@ class ImageDataset_Parts(ImageDataset):
     }
 
     def __init__(self, Parts=None, sigma_frac=0.05, min_sigma=4.0, part_radius=None,
-                 annotated_parts=None, visible_thr=0.5, transform=None, **kwargs ):
+                 annotated_parts=None, absent_parts=None, visible_thr=0.5, transform=None, **kwargs ):
         # self.parts = [ "Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings" ]
         self.parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order
         self.sigma_frac = sigma_frac  # Gaussian sigma as a fraction of the keypoint extent (animal size)
@@ -562,6 +564,10 @@ class ImageDataset_Parts(ImageDataset):
         # are the dataset names, found in each image path (source_of)
         assert annotated_parts is not None, "ImageDataset_Parts needs annotated_parts (see data/__init__.py)"
         self.annotated_parts = annotated_parts
+        # {source dataset: {part: exceptions}} (Animal_Parts.ABSENT_PARTS): parts the dataset does not annotate
+        # but its images cannot show, except those whose file name contains one of the exceptions; they have
+        # no shapes, so part_mask False -> presence label 0 (known_parts)
+        self.absent_parts = absent_parts or {}
         self.visible_thr = visible_thr  # heatmap peak (1 at the keypoints) a part needs after the transform
         # part_radius: {dataset: {part: r}} (Animal_Parts.PART_RADIUS), overriding some or all of PART_RADIUS
         # for that dataset's images; images of a dataset not listed use PART_RADIUS
@@ -597,6 +603,15 @@ class ImageDataset_Parts(ImageDataset):
     def dataset_parts(self, img_path):
         """Parts the image's source dataset annotates: a dataset property, independent of the image's labels."""
         return self.annotated_parts[self.source_of(img_path)]
+
+    def known_parts(self, img_path):
+        """Parts with a known presence label for the image: those its dataset annotates, plus those the image
+        cannot show (absent_parts of its dataset, unless its file name contains one of the part's exceptions)."""
+        source = self.source_of(img_path)
+        name = os.path.basename(img_path).lower()
+        absent = {p for p, exceptions in self.absent_parts.get(source, {}).items()
+                  if not any(e in name for e in exceptions)}
+        return self.annotated_parts[source] | absent
 
     def radius_of(self, img_path):
         """{part: sigma multiplier} for the image (its source dataset's)."""
@@ -650,7 +665,7 @@ class ImageDataset_Parts(ImageDataset):
         cloth_id_batch = torch.tensor(clothes_id, dtype=torch.int64)
 
         heatmaps = self.generate_heatmap(img, _parts, img_path)  # P 3-channel PIL images
-        presence_mask = torch.tensor([p in self.dataset_parts(img_path) for p in self.parts])
+        presence_mask = torch.tensor([p in self.known_parts(img_path) for p in self.parts])
 
         seed = random.randint(0, 2**31 - 1)  # new draw per sample, replayed for every heatmap
         set_seed(seed)

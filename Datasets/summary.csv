@@ -1,6 +1,6 @@
 dataset,train_ids,val_ids,test_ids,train_imgs,val_imgs,test_imgs,missing_files
 Amur Tigers,68,7,32,1307,107,473,0
-Animal_Pose,3604,,973,3604,,973,0
+Animal_Pose,3603,,973,3603,,973,0
 AnimalWeb,15185,,3805,15185,,3805,0
 CUB-200-2011,200,,200,5994,,5794,0
 DogFLW,120,,120,3847,,479,0

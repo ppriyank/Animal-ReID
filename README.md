@@ -9,22 +9,15 @@ Code for
 
 ## ToDo
 
-- Verify Data splitting 
-    Train and Test should not use repeated ID 
-
-- Datasets/VIZ_BODY_PARTS
+- Datasets/Animal_Parts/VIZ_BODY_PARTS
     Verify parts visualization is correct 
 
 - Verify training code 
 
 - Verify Entrie pipeline for training and testing 
 
-- Verify Split dataset 
 
 - Verify "verify script testing everything"
-
-- Verify evaluation metrics code 
-    - verify large dataset and chunking 
 
 
 

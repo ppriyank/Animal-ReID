@@ -206,6 +206,20 @@ class Animal_Parts(object):
         },
     }
 
+    # parts a source dataset never labels but that its images cannot show: {dataset: {part: exceptions}}, where
+    # exceptions are lowercase substrings of the image file name marking the images that can show the part
+    # (() = none can). Outside the exceptions the presence label is known to be 0, so ImageDataset_Parts counts
+    # the part as annotated there (presence_mask True, no shapes -> part_mask False -> presence label 0) instead
+    # of leaving it out of the presence loss; in the exceptions it stays unknown (left out).
+    # Animal_Pose (cat, cow, dog, horse, sheep) and DogFLW (dogs) have no wings at all. AnimalWeb's 350
+    # species are mammals and two reptiles except 11 penguins (775 train / 193 test images), which have
+    # wings; its file names are <species>_<n>.jpg, e.g. "emperorpenguin_12.jpg".
+    ABSENT_PARTS = {
+        "Animal_Pose": {"Wings": ()},
+        "DogFLW":      {"Wings": ()},
+        "AnimalWeb":   {"Wings": ("penguin",)},
+    }
+
     # per source dataset, multiplier on the heatmap Gaussian sigma of each part (data/dataset_loader.py
     # ImageDataset_Parts: sigma = sigma_frac * the animal's keypoint extent (>= min_sigma) * PART_RADIUS[ds][part]).
     # Every dataset uses the original global multipliers (ImageDataset_Parts.PART_RADIUS: Eyes 2.0, Mouth 1.5,
