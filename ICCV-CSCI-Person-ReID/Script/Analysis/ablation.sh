@@ -64,4 +64,22 @@ NAME=Dv3-Parts-NoFocal
 TRAIN $NAME "TRAIN.PART_FOCAL_WT 0.0 " 
 EVAL $NAME 
            
+######### last 3 layers of mean attention 
+NAME=Dv3-Parts-3
+TRAIN $NAME "MODEL.TOP_K 3 "
+EVAL $NAME "MODEL.TOP_K 3 "
+        
+######### JS Div loss
+NAME=Dv3-Parts-JS
+TRAIN $NAME "TRAIN.JS_DIV True " 
+EVAL $NAME 
 
+######### no diverse loss    
+NAME=Dv3-Parts-NoDiv
+TRAIN $NAME "TRAIN.PART_DIV_WT 0.0"
+EVAL $NAME
+
+######### no drain loss    
+NAME=Dv3-Parts-NoDrain
+TRAIN $NAME "TRAIN.PART_DRAIN_WT 0.0"
+EVAL $NAME

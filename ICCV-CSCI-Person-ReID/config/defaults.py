@@ -257,6 +257,12 @@ _C.TRAIN_step_FN = None
 _C.ANIMAL_MODE = None
 _C.DATA.TIGHT_CROP = None
 _C.MODEL.LORA = None
+# LoRA (DinoV3_Parts_LoRA): rank per adapted matrix, alpha (update scaled by alpha / rank), dropout on the LoRA input,
+# and LORA_MLP: also adapt the block MLP linears (fc1 / fc2), for the ablation (default: attention qkv + proj only)
+_C.MODEL.LORA_RANK = 8
+_C.MODEL.LORA_ALPHA = 16
+_C.MODEL.LORA_DROPOUT = 0.0
+_C.MODEL.LORA_MLP = False
 
 
 _C.DATA.PARTS = ["Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings"]

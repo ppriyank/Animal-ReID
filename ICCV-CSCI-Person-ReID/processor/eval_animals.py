@@ -10,7 +10,7 @@ from torch import distributed as dist
 
 
 from torchvision.utils import save_image 
-from tools.utils import normalize, _dump_heatmaps
+from tools.utils import normalize, _dump_heatmaps, _dump_part_rows
 
 @torch.no_grad()
 def extract_img_feature(model, dataloader, device=None, cfg=None, evaluator=None ):
@@ -196,8 +196,26 @@ def extract_img_heatmaps(model, dataloader, device=None, cfg=None, evaluator=Non
         dist.all_reduce(presence_cm)
     return sums, counts, presence_cm, parts
 
+@torch.no_grad()
+def extract_img_heatmaps_no_eval(model, dataloader, device=None, cfg=None, dump=None, n_batches=4, n_rows=5):
+    """Part attention on a dataset without part labels (e.g. a ReID test set), rank 0 only: the first n_batches
+    batches, one png per batch, <dump>_batch<i>.png, with n_rows images of the batch (spread evenly) as rows:
+    the image, then each part's attention map (title: part name + model presence %)."""
+    if not dump or (dist.is_initialized() and dist.get_rank() != 0):
+        return
+    parts = list(cfg.DATA.PARTS) if cfg is not None else None
+    base, ext = os.path.splitext(dump)
+    for counter, data in enumerate(dataloader):
+        if counter >= n_batches:
+            break
+        imgs = data[0].to(device)
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            atten, parts_presence = model(imgs)                                 # B, P, h, w ; B, P
+        _dump_part_rows(imgs, atten, f"{base}_batch{counter}{ext or '.png'}", n=n_rows,
+                        part_names=parts, presence_logits=parts_presence)
 
-def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, rank_writer=None, mAP_writer=None, prefix=None, dump=None, evaluator=None):
+
+def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, rank_writer=None, mAP_writer=None, prefix=None, dump=None, evaluator=None, no_eval=None ):
     """Quality of the part attention maps against the ground-truth part heatmaps on the test split.
     Returns (mass on part, pointing), each the part-balanced mean (mean over the maps of each part, then the plain
     mean over the parts that have maps, so Eyes / Mouth, ~54% of the maps, do not dominate), in [0, 1] or NaN when
@@ -212,8 +230,12 @@ def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, 
     dump_path, dump_every = None, None 
     if dump:
         dump_path = os.path.join(cfg.OUTPUT_DIR, f"heatmaps_epoch{epoch}.png")
-        dump_every = int(len(val_loader) // 4 )
+        dump_every = max(1, len(val_loader) // 4)
 
+    if no_eval:
+        # visualisation only (no metrics): returns NaN in place of (rank1, mAP)
+        extract_img_heatmaps_no_eval(model, val_loader, device=device, cfg=cfg, dump=dump_path)
+        return float("nan"), float("nan")
     sums, counts, presence, parts = extract_img_heatmaps(model, val_loader, device=device, cfg=cfg, dump=dump_path, dump_every=dump_every)
     # NaN where a metric has no defined value (e.g. AUC when the part region covers every patch), never 0
     nan = torch.tensor(float("nan"), dtype=sums.dtype, device=sums.device)

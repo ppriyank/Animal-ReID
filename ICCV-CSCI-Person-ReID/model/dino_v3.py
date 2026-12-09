@@ -502,11 +502,50 @@ class DinoV3_Parts(DinoV3):
 
 
 
+class DinoV3_Parts_LoRA(DinoV3_Parts):
+    TRAINABLE = ('head.', 'norm.', 'fc_norm.', 'cls_token', 'reg_token')   # name prefixes trained besides LoRA
+
+    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, **kwargs):
+        # DinoV3_Parts sets new_params=['Parts']; extended below so 'lora' keys may be missing from the hub checkpoint
+        super().__init__(qkv_bias=qkv_bias, **kwargs)
+        self.new_params = list(self.new_params or []) + ['lora']
+        self.reid_output = True
+        from model.utils.lora import MergedLinear, Linear
+        lora = dict(r=lora_rank, lora_alpha=lora_alpha, lora_dropout=lora_dropout, merge_weights=False)
+
+        for name, param in self.named_parameters():
+            param.requires_grad = name.startswith(self.TRAINABLE)
+
+        # LoRA layers freeze their own weight / bias: only lora_A / lora_B train
+        for blk in self.blocks:
+            blk.attn.qkv = MergedLinear(self.embed_dim, self.embed_dim * 3, enable_lora=[True, True, True],
+                                        bias=False, **lora)
+            blk.attn.proj = Linear(self.embed_dim, self.embed_dim, **lora)
+            if lora_mlp:
+                for child, m in list(blk.mlp.named_children()):
+                    if isinstance(m, nn.Linear):
+                        setattr(blk.mlp, child, Linear(m.in_features, m.out_features, bias=m.bias is not None, **lora))
+        self._print_trainable_params()
+
+    def forward(self, x, cloth_id=None):
+        if not self.reid_output:
+            return super().forward(x, cloth_id)
+        x, _ = self.forward_features(x, cloth_id)
+        parts = self.forward_part_heads(x)
+        gate = self.part_presence(parts).detach().float().sigmoid().unsqueeze(-1)   # B, P, 1
+        if self.spatial_avg:
+            feat = self.forward_spatial_head(x, pre_logits=True)
+        else:
+            feat = self.forward_head(x, pre_logits=True)
+        feat = feat + (parts * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+        if not self.training:
+            return feat
+        return self.head(feat), feat
 
 
 def _create_dinov3(hf_hub_id, pretrained=True, use_loRA=None, by_parts=None, **kwargs):
     if by_parts:
-        model = DinoV3_Parts(**kwargs)
+        model = DinoV3_Parts_LoRA(**kwargs) if use_loRA else DinoV3_Parts(**kwargs)
     elif use_loRA:
         model = DinoV3_LoRA(**kwargs)
     else:
@@ -563,6 +602,8 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
                           embed_dim=1024, depth=24, num_heads=16, 
                           by_parts=True, Parts=Parts, top_k_atten=top_k_atten, 
                           parts_score_lr=parts_score_lr,
+                          lora_rank=kwargs['config'].MODEL.LORA_RANK, lora_alpha=kwargs['config'].MODEL.LORA_ALPHA,
+                          lora_dropout=kwargs['config'].MODEL.LORA_DROPOUT, lora_mlp=kwargs['config'].MODEL.LORA_MLP,
 
                           **kwargs)
 

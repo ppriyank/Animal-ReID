@@ -382,3 +382,29 @@ def _dump_heatmaps(imgs, atten, heatmap, part_mask, path, n=8, alpha=1.0, img_op
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     save_image(torch.cat(rows + [row4], 0), path, nrow=len(imgs))
 
+
+def _dump_part_rows(imgs, atten, path, n=5, alpha=1.0, img_opacity=0.4, part_names=None, presence_logits=None):
+    """Saves a png with one row per image (n images spread evenly over the batch) and 1 + P columns: the image
+    alone, then each of its P part attention maps on its own (as row 4 of _dump_heatmaps: each map divided by its
+    own max, no gamma), titled "<part>" or, with presence_logits (B x P), "<part> <model presence %>".
+    For images without part labels (e.g. ReID test sets). Call under torch.no_grad()."""
+    B, P = atten.shape[:2]
+    sel = torch.linspace(0, B - 1, steps=min(n, B)).round().long().tolist()
+    imgs, atten = imgs[sel].float(), atten[sel].float()
+    up = F.interpolate(atten, size=imgs.shape[-2:], mode="bilinear", align_corners=False)
+    names = list(part_names) if part_names else [f"part {c}" for c in range(P)]
+    prob = presence_logits[sel].detach().float().sigmoid().cpu() if presence_logits is not None else None
+    single = torch.eye(P, device=imgs.device)                                                      # P,P one-hot
+    accurate = dict(alpha=alpha, img_opacity=img_opacity, gamma=1.0, norm="max")
+    rows = []
+    for i in range(len(sel)):
+        img_i = overlay_heatmap(imgs[i:i + 1], up[i:i + 1], torch.zeros_like(single[:1]), **accurate)  # image only
+        per_part = overlay_heatmap(imgs[i:i + 1].expand(P, -1, -1, -1), up[i:i + 1].expand(P, -1, -1, -1),
+                                   single, **accurate)
+        rows.append(_label_panel(img_i[0], "Image")[None])
+        for c in range(P):
+            title = f"{names[c]} {prob[i, c].item():.0%}" if prob is not None else names[c]
+            per_part[c] = _label_panel(per_part[c], title, PART_COLORS[c % len(PART_COLORS)])
+        rows.append(per_part)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    save_image(torch.cat(rows, 0), path, nrow=P + 1)

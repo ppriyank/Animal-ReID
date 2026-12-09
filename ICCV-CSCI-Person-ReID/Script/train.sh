@@ -138,7 +138,7 @@ EVAL() {
     ### Eval 
     WT=Dump/$NAME-$SEED/"$MODEL"_best.pth   # training saves to Dump/<OUTPUT_DIR>     
     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --eval --resume --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+        train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
         AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN \
         MODEL.NAME $MODEL $VAR \
         TEST.WEIGHT $WT OUTPUT_DIR $NAME-$SEED/eval SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
@@ -161,26 +161,62 @@ TRAIN() {
     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt
 }
 
+REID_VIZ() {
+    local NAME=$1
+    local VAR=$2
+
+    local DATASET   # the loop variable would otherwise overwrite the global DATASET (Animal_Parts) used by later EVAL / TRAIN calls
+    local items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "Dog")
+    for DATASET in "${items[@]}"; do
+        echo "$DATASET"
+
+        WT=Dump/$NAME-$SEED/"$MODEL"_best.pth   # training saves to Dump/<OUTPUT_DIR>     
+        CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+            train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+            AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN TRAIN_DUMP True \
+            MODEL.NAME $MODEL $VAR \
+            TEST.WEIGHT $WT OUTPUT_DIR $NAME-$SEED/$DATASET SOLVER.SEED $SEED TEST.MODE True 
+    done
+}
 
 
-# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-3-1244.txt
-# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-JS-1244.txt
-# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-No_PtScore-1244.txt
-# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-No-CE_Smo_Div-1244.txt
+### ReID 
+TRAIN_LORA() {
+    local NAME=$1
+    local VAR=$2
+    
+    # LoRA solver (LoRA paper: AdamW, lr ~1e-4 - 5e-4): the default SGD at 2e-5 barely moves LoRA B (starts at 0).
+    # AdamW lr is not scaled with NUM_GPU. Weight decay 0.01 on the 2-D params (LoRA A / B, head); 1-D params
+    # (norm, biases) and cls / reg tokens get none (make_optimizer). Short warmup: only small new params train.
+    # Anything in VAR (e.g. "MODEL.LORA_MLP True", "SOLVER.BASE_LR 2e-4") wins: it comes later on the command line.
+    local LORA_ARGS="SOLVER.OPTIMIZER_NAME AdamW SOLVER.BASE_LR 1e-4 SOLVER.WARMUP_LR 1e-6 SOLVER.WARMUP_EPOCHS 2 \
+        SOLVER.WEIGHT_DECAY 0.01 SOLVER.WEIGHT_DECAY_BIAS 0.0 SOLVER.BIAS_LR_FACTOR 1 \
+        MODEL.LORA_RANK 8 MODEL.LORA_ALPHA 16"
+    
+    local DATASET NAME_LOCAL   # keep the global DATASET (Animal_Parts) for later EVAL / TRAIN calls
+    local items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
+    for DATASET in "${items[@]}"; do
+        echo "$DATASET"
+        NAME_LOCAL="$NAME"-LoRA-$DATASET
 
-# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-No-CE_Smo-1244.txt
-# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-NoDiv-1244.txt
-# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-NoCE-1244.txt
-# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-NoDrain-1244.txt
-# rm rm ICCV-CSCI-Person-ReID/ucf_output/Dv3-Parts-Sampled-1244.txt
+        BASE_WT=Dump/$NAME-$SEED/"$MODEL"_best.pth   
+        CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+            train.py --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+            MODEL.NAME $MODEL MODEL.LORA True TEST.WEIGHT $BASE_WT $LORA_ARGS $VAR \
+            OUTPUT_DIR $NAME_LOCAL SOLVER.SEED $SEED >> ucf_output/$NAME_LOCAL-$SEED.txt    
+
+        echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME_LOCAL-$SEED.txt
+        WT=Dump/$NAME_LOCAL/"$MODEL"_best.pth
+        CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+            train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+            MODEL.NAME $MODEL MODEL.LORA True $LORA_ARGS $VAR \
+            TEST.WEIGHT $WT OUTPUT_DIR $NAME_LOCAL/eval SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME_LOCAL-$SEED.txt   
+    done
+}
 
 
-
-
-
-
-
-
+    
+    
 
 
 
@@ -196,46 +232,19 @@ TRAIN() {
 # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id " 
 # EVAL $NAME
 
-
 # ######### No Smoothing
 # NAME=Dv3-Parts-NoSmo 
 # TRAIN $NAME "TRAIN.PART_KL_SMOOTH 0.0 "
 # EVAL $NAME 
 
-# ######### last 3 layers of mean attention 
-# NAME=Dv3-Parts-3
-# TRAIN $NAME "MODEL.TOP_K 3 "
-# EVAL $NAME "MODEL.TOP_K 3 "
-        
 # ######### no parts score + Sampling     
 # NAME=Dv3-Parts-No_PtScore_Sampled
 # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 "
 # EVAL $NAME
-     
-# ######### JS Div loss
-# NAME=Dv3-Parts-JS
-# TRAIN $NAME "TRAIN.JS_DIV True " 
-# EVAL $NAME 
 
 # ######### no parts score     
 # NAME=Dv3-Parts-No_PtScore
 # TRAIN $NAME "TRAIN.PART_SCORE_WT 0.0"
-# EVAL $NAME
-
-
-
-
-# ######### no diverse loss    
-# NAME=Dv3-Parts-NoDiv
-# TRAIN $NAME "TRAIN.PART_DIV_WT 0.0"
-# EVAL $NAME
-
-
-
-
-# ######### no diverse loss    
-# NAME=Dv3-Parts-NoDrain
-# TRAIN $NAME "TRAIN.PART_DRAIN_WT 0.0"
 # EVAL $NAME
 
 # ######### No CE 
@@ -243,18 +252,10 @@ TRAIN() {
 # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 " 
 # EVAL $NAME 
 
-
-
-
-
-
-
-
 # ######### No CE - No smooth 
 # NAME=Dv3-Parts-No-CE_Smo
 # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 "
 # EVAL $NAME 
-
 
 # ######### No CE - No smooth - very small Diversity loss
 # NAME=Dv3-Parts-No-CE_Smo_Div
@@ -263,14 +264,29 @@ TRAIN() {
 
 
    
-######### no parts score + Sampling     
-NAME=Dv3-Parts-No_PtScore_Smooth_CE_Sampled
-TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
+# ######### no parts score + Sampling     
+# NAME=Dv3-Parts-No_PtScore_Smooth_CE_Sampled
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
+# EVAL $NAME
+
+
+# NAME=Dv3-Parts-No-CE_Smo_Div
+# EVAL $NAME
+# REID_VIZ $NAME
+
+# NAME=Dv3-Parts-NoCE
+# EVAL $NAME
+
+
+
+######### vanilla
+NAME=Dv3-Parts 
+TRAIN_LORA $NAME "" 
 EVAL $NAME
 
 
-# Diverse_Loss(atten)
-# Whether feat + feat_parts.mean(1) helps ReID
+
+
 # Design transofrmer removing class / register token draining completely ... loss funciton in model design 
 # Design transofrmer one spatial patch can belong to only one parts class token 
 # Row 4 visualization is much sharper than row 2

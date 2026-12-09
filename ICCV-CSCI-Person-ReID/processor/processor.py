@@ -54,7 +54,7 @@ def default_img_loader(cfg, data, ):
     
     return samples, targets, clothes, meta, camids, text
 
-def evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, val_loader_same, device, epoch, rank_writer, mAP_writer, dataset, eval_mode=None, evaluator=None, dump=None, evaluator_general=None, queryloader=None, galleryloader=None , aux_dump=None):
+def evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, val_loader_same, device, epoch, rank_writer, mAP_writer, dataset, eval_mode=None, evaluator=None, dump=None, evaluator_general=None, queryloader=None, galleryloader=None , aux_dump=None, no_eval=None):
     model.eval()
     cmc_overall, mAP_overall = None, None 
     rank1, mAP, cmc_overall, mAP_overall = None, None, None, None 
@@ -101,8 +101,9 @@ def evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, 
     elif 'ccvid' in cfg.DATA.DATASET :
         rank1, mAP = vid_test(cfg, model, val_loader[0], val_loader[1], dataset, device, dump_w_index=eval_mode, dump=do_dump)
     elif cfg.ANIMAL_MODE:
-        if 'Animal_Parts' in cfg.DATA.DATASET:
-            rank1, mAP = test_key_points_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)
+        # no_eval: part attention pngs only (ReID datasets have no part labels, Animal_Parts skips the metrics)
+        if 'Animal_Parts' in cfg.DATA.DATASET or no_eval:
+            rank1, mAP = test_key_points_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump, no_eval=no_eval)
         else:
             rank1, mAP, mINP = test_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)
     if 'mevid' in cfg.DATA.DATASET: 
@@ -296,7 +297,7 @@ def do_train(cfg,
             elif TRAIN_step_FN == train_step:
                 train_step_labels_dump(cfg, model, train_loader, optimizer, optimizer_center, loss_fn, scaler, loss_meter, acc_meter, scheduler,  -1, train_writer=train_writer, training_mode=training_mode, **kwargs )
             else:
-                assert False, "not verified yet"
+                evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, val_loader_same, device, -1, rank_writer, mAP_writer, dataset, eval_mode=cfg.TEST.MODE, evaluator=evaluator, dump=True, evaluator_general=evaluator_general, queryloader=queryloader, galleryloader=galleryloader, no_eval=True)    
         elif cfg.AUX_DUMP:
             rank1, mAP, _, _ =  evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, val_loader_same, device, -1, rank_writer, mAP_writer, dataset, eval_mode=cfg.TEST.MODE, evaluator=evaluator, dump=True, evaluator_general=evaluator_general, queryloader=queryloader, galleryloader=galleryloader, aux_dump=True)    
             logger.info("==> EVAL: Rank-1 {:.1%}, Map {:.1%} achieved".format(rank1, mAP))

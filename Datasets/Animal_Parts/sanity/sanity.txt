@@ -1,0 +1,28 @@
+Animal_Parts part targets sanity check (2026-12-09 04:33:07)
+sigma_file /home/priyank/Animal-ReID/Datasets/Animal_Parts/part_sigma.json
+heatmaps   /data/priyank/synthetic/Animals/Animal_Parts_heatmaps
+npz files 39680 / samples 39680: OK
+
+dataset       part   n drawn  %>=1 patch mean>=.5 med #patches med max mean drawn!=has-shapes nonzero undrawn
+AnimalWeb     Eyes     18990              100.00%            2        0.735                 0               0
+AnimalWeb     Mouth    18990              100.00%            2        0.763                 0               0
+Animal_Pose   Eyes      4392              100.00%            2        0.697                 0               0
+Animal_Pose   Mouth     4379              100.00%            1        0.664                 0               0
+Animal_Pose   Ear       4416              100.00%            3        0.733                 0               0
+Animal_Pose   Tail      2337              100.00%            2        0.739                 0               0
+Animal_Pose   Legs      3918              100.00%            6        0.758                 0               0
+CUB-200-2011  Eyes     11453              100.00%            1        0.617                 0               0
+CUB-200-2011  Mouth    11745              100.00%            1        0.614                 0               0
+CUB-200-2011  Tail     10961              100.00%            3        0.813                 0               0
+CUB-200-2011  Legs      9721              100.00%            3        0.771                 0               0
+CUB-200-2011  Wings    11459              100.00%            6        0.871                 0               0
+DogFLW        Eyes      4325              100.00%            3        0.762                 0               0
+DogFLW        Mouth     4325              100.00%            3        0.876                 0               0
+DogFLW        Ear       4326              100.00%            5        0.944                 0               0
+
+bit-exact vs ImageDataset_Parts(sigma_file, test transform): AnimalWeb     50/50 (max |diff| 0)
+bit-exact vs ImageDataset_Parts(sigma_file, test transform): Animal_Pose   50/50 (max |diff| 0)
+bit-exact vs ImageDataset_Parts(sigma_file, test transform): CUB-200-2011  50/50 (max |diff| 0)
+bit-exact vs ImageDataset_Parts(sigma_file, test transform): DogFLW        50/50 (max |diff| 0)
+
+ALL CHECKS PASSED (7s)
