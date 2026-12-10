@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 """Parse final ReID results from log files into a Models x Datasets table.
 
-Log files are expected as  <DATASET>_<MODEL>-<SEED>.txt  (e.g. Amur-Tigers_Dv2_Image-1244.txt).
+Log files are expected as  <DATASET>_<MODEL>-<SEED>.txt  (e.g. Amur-Tigers_Dv2_Image-1244.txt)
+or  <MODEL>-<DATASET>-<SEED>.txt  (e.g. Dv3-Parts-LoRA-Amur-Tigers-1244.txt).
 log_dir is searched recursively. Logs inside a subfolder (e.g. Done/Dinov3-B/...) are reported
 under the subfolder name as the row label; if a subfolder holds several different models, the
 row label becomes <subfolder>/<model>. Logs directly in log_dir use <MODEL> from the filename.
@@ -65,9 +66,16 @@ def split_name(fname):
     stem = os.path.splitext(fname)[0]
     names = {d: d for d in DATASETS}
     names.update(DATASET_ALIASES)
-    for prefix in sorted(names, key=len, reverse=True):
+    by_len = sorted(names, key=len, reverse=True)
+    # <DATASET>_<MODEL>-<SEED>
+    for prefix in by_len:
         if stem.startswith(prefix + "_"):
             return names[prefix], stem[len(prefix) + 1:]
+    # <MODEL>-<DATASET>-<SEED>  or  <MODEL>-<DATASET>  (model name = <MODEL>[-<SEED>])
+    for ds in by_len:
+        m = re.match(rf"^(.+)-{re.escape(ds)}(-.+)?$", stem)
+        if m:
+            return names[ds], m.group(1) + (m.group(2) or "")
     return None, None
 
 
@@ -248,11 +256,32 @@ def main():
             for r, v in enumerate(vals[:2], 1):
                 rank[(d, m, v)] = r
 
+    # ---- best per column among new methods (rows not from existing works) ----
+    new_best = {}
+    for d in COLS:
+        for m in METRICS:
+            vs = [round(val(mo, d, m), 1) for mo in models
+                  if mo not in refs_set and val(mo, d, m) is not None
+                  and not (d == AVG and mo in partial)]
+            if vs:
+                new_best[(d, m)] = max(vs)
+
+    def colour_rank(model, d, m, v):
+        """1/2 = best/2nd overall, 'new' = best among new methods (not already 1/2), else None."""
+        if d == AVG and model in partial:
+            return None
+        r = rank.get((d, m, round(v, 1)))
+        if r:
+            return r
+        if model not in refs_set and new_best.get((d, m)) == round(v, 1):
+            return "new"
+        return None
+
     def to_terminal(color):
         """Box-drawn table for the terminal: dataset names centred over their metric columns,
         '┃' between datasets, '│' between metrics, ANSI green/yellow for best/2nd best."""
-        ansi = {1: "\033[1;32m", 2: "\033[1;33m"}
-        ansi_minp = {1: "\033[1;31m", 2: "\033[1;34m"}  # mINP: red = best, blue = 2nd
+        ansi = {1: "\033[1;32m", 2: "\033[1;33m", "new": "\033[1;34m"}
+        ansi_minp = {1: "\033[1;31m", 2: "\033[1;35m", "new": "\033[1;34m"}  # mINP: red = best, magenta = 2nd
         has_tag = not args.no_tag and any(t != "T" for _, t in table.values())
         tag_w = 2 if has_tag else 0              # room for " B" / " *"
         mark_w = len(PARTIAL) if partial else 0   # room for the partial-Avg mark
@@ -279,9 +308,7 @@ def main():
             if res is None or m not in res:
                 return "-".rjust(mw[i] - tw - 2).ljust(mw[i])
             txt = f"{res[m]:.1f}"
-            r = rank.get((d, m, round(res[m], 1)))
-            if d == AVG and model in partial:
-                r = None
+            r = colour_rank(model, d, m, res[m])
             t = f" {tag}" if last and tag != "T" and not args.no_tag else ""
             if d == AVG:  # Avg: mark partial averages instead of a source tag
                 t = PARTIAL if model in partial else ""
@@ -308,7 +335,8 @@ def main():
             if model == last_ref:
                 out.append(rule("─", "╂"))
         out.append(rule("━", "┻"))  # closing line after all models
-        legend = ("green = best, yellow = 2nd best per column (mINP: red = best, blue = 2nd)"
+        legend = ("green = best, yellow = 2nd best per column (mINP: red = best, magenta = 2nd); "
+                  "blue = best among new methods"
                   if color else "ranked per column")
         notes = ["", "B = best val epoch, no test run yet; * = run still in progress; "
                      "no tag = test-mode EVAL"] if args.tag else []
@@ -321,7 +349,7 @@ def main():
     def to_preview_md():
         """Pure-markdown table for VSCode preview: one header row (dataset name on its first
         metric column), a '┃' column between datasets, colours via KaTeX \\color."""
-        colors = {1: "green", 2: "orange"}
+        colors = {1: "green", 2: "orange", "new": "blue"}
         SEP = "┃"
         header = ["Model"]
         for d in COLS:
@@ -338,18 +366,19 @@ def main():
                         row.append("-")
                         continue
                     txt = f"{res[m]:.1f}"
-                    r = rank.get((d, m, round(res[m], 1)))
+                    r = colour_rank(model, d, m, res[m])
                     if d == AVG and model in partial:
-                        r, txt = None, txt + PARTIAL
+                        txt += PARTIAL
                     if r:
-                        c = {1: "red", 2: "blue"}[r] if m == "mINP" else colors[r]
+                        c = {1: "red", 2: "magenta", "new": "blue"}[r] if m == "mINP" else colors[r]
                         txt = f"$\\color{{{c}}}{{\\textbf{{{txt}}}}}$"
                     if i == len(METRICS) - 1 and tag != "T" and not args.no_tag and d != AVG:
                         txt += f" ({tag})"
                     row.append(txt)
             lines.append("| " + " | ".join(row) + " |")
         return "\n".join([
-            "Green = best, orange = 2nd best per column (mINP: red = best, blue = 2nd).", "",
+            "Green = best, orange = 2nd best per column (mINP: red = best, magenta = 2nd); "
+            "blue = best among new methods.", "",
             *lines,
             *(["", "(B) = best val epoch, no test run yet; (*) = run still in progress; "
                    "no tag = test-mode EVAL"] if args.tag else []),

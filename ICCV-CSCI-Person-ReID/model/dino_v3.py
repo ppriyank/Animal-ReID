@@ -505,9 +505,19 @@ class DinoV3_Parts(DinoV3):
 class DinoV3_Parts_LoRA(DinoV3_Parts):
     TRAINABLE = ('head.', 'norm.', 'fc_norm.', 'cls_token', 'reg_token')   # name prefixes trained besides LoRA
 
-    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, **kwargs):
+    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, specific_parts=None, **kwargs):
         # DinoV3_Parts sets new_params=['Parts']; extended below so 'lora' keys may be missing from the hub checkpoint
         super().__init__(qkv_bias=qkv_bias, **kwargs)
+        
+        # per-part mask (P,) of the parts kept in the ReID feature; a buffer so .cuda() / DDP move it with the model,
+        # non-persistent so checkpoints (base parts weights, saved LoRA weights) load without a missing / unexpected key
+        valid = None
+        if specific_parts:
+            unknown = set(specific_parts) - set(self.part_names)
+            assert not unknown, f"TRAIN.SELECT_PARTS {sorted(unknown)} not in model parts {self.part_names}"
+            valid = torch.tensor([float(e in specific_parts) for e in self.part_names])
+        self.register_buffer('valid', valid, persistent=False)
+
         self.new_params = list(self.new_params or []) + ['lora']
         self.reid_output = True
         from model.utils.lora import MergedLinear, Linear
@@ -533,6 +543,9 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
         x, _ = self.forward_features(x, cloth_id)
         parts = self.forward_part_heads(x)
         gate = self.part_presence(parts).detach().float().sigmoid().unsqueeze(-1)   # B, P, 1
+        if self.valid is not None:
+            gate = gate * self.valid.unsqueeze(0).unsqueeze(-1)
+            
         if self.spatial_avg:
             feat = self.forward_spatial_head(x, pre_logits=True)
         else:
@@ -604,6 +617,7 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
                           parts_score_lr=parts_score_lr,
                           lora_rank=kwargs['config'].MODEL.LORA_RANK, lora_alpha=kwargs['config'].MODEL.LORA_ALPHA,
                           lora_dropout=kwargs['config'].MODEL.LORA_DROPOUT, lora_mlp=kwargs['config'].MODEL.LORA_MLP,
+                          specific_parts=kwargs['config'].TRAIN.SELECT_PARTS, 
 
                           **kwargs)
 

@@ -4,6 +4,9 @@ import functools
 import copy
 import os.path as osp
 import os 
+import json
+import math
+from scipy.special import erf
 from PIL import Image
 from torch.utils.data import Dataset
 import numpy as np
@@ -41,10 +44,10 @@ import importlib.util
 
 
 def _load_viz_body_parts_utils():
-    """<repo>/Datasets/VIZ_BODY_PARTS/utils.py, the shape -> Gaussian blob code shared with the part
+    """<repo>/Datasets/Animal_Parts/VIZ_BODY_PARTS/utils.py, the shape -> Gaussian blob code shared with the part
     visualisations (loaded by path: its name would clash with tools/utils)."""
     repo = "/".join(osp.realpath(__file__).split("/")[:-3])
-    path = osp.join(repo, "Datasets", "VIZ_BODY_PARTS", "utils.py")
+    path = osp.join(repo, "Datasets", "Animal_Parts", "VIZ_BODY_PARTS", "utils.py")
     spec = importlib.util.spec_from_file_location("viz_body_parts_utils", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -524,7 +527,8 @@ class ImageDataset_Parts(ImageDataset):
     """Returns the usual 6-tuple; the last slot is a dict instead of aux_info:
         {"heatmap": (P, H, W) float tensor in [0, 1], one channel per part in self.parts order,
          "part_mask": (P,) bool tensor, part visible in the augmented image (heatmap_exists in train / eval,
-                      also the presence classifier's label): the part has annotated points and its heatmap
+                      also the presence classifier's label): the part has annotated points (no shapes ->
+                      all-zero heatmap -> always False) and its heatmap
                       peak after the transform is >= visible_thr, so a part whose annotation is cropped out
                       or erased by RandomErasing is False (only a faint blob tail left counts as erased),
          "presence_mask": (P,) bool tensor, the part's presence label is known, from the image's source dataset
@@ -537,53 +541,42 @@ class ImageDataset_Parts(ImageDataset):
     A part with no annotated points (not visible, or never labelled by the dataset) gives an all-zero channel.
     Samples come from Animal_Parts: parts = {part: [(kind, animal, (n, 2) array of (x, y)), ...]} with
     kind "point" / "chain" / "polygon"; each shape becomes a Gaussian blob of the distance to it, drawn by
-    Datasets/VIZ_BODY_PARTS/utils.py (gaussian_from_shape).
+    Datasets/Animal_Parts/VIZ_BODY_PARTS/utils.py (gaussian_from_shape).
     """
     PART_COLORS = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 200, 0), (0, 255, 255), (255, 0, 255)]
 
-    # default per-part multiplier on the heatmap Gaussian sigma (spread); parts not listed use 1.0.
-    # Parts marked by one or two points that stand for a larger area get a wider spread
-    # (one point per wing in CUB, ear base points in Animal-Pose, tail base only).
-    # Animal_Parts overrides it per source dataset (Animal_Parts.PART_RADIUS, passed as part_radius).
-    PART_RADIUS = {
-        "Eyes":  2.0,
-        "Mouth": 1.5,
-        "Ear":   2.0,
-        "Tail":  1.5,
-        "Legs":  1.5,
-        "Wings": 2.5,
-    }
-
-    def __init__(self, Parts=None, sigma_frac=0.05, min_sigma=4.0, part_radius=None,
-                 annotated_parts=None, absent_parts=None, visible_thr=0.5, transform=None, **kwargs ):
-        # self.parts = [ "Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings" ]
+    def __init__(self, Parts, annotated_parts, part_radius, chain_radius=None, absent_parts=None, sigma_file=None,
+                 sigma_frac=0.05, min_sigma=4.0, min_patch_mean=0.52, patch=16, visible_thr=0.5, transform=None,
+                 **kwargs):
         self.parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order
-        self.sigma_frac = sigma_frac  # Gaussian sigma as a fraction of the keypoint extent (animal size)
-        self.min_sigma = min_sigma    # in image pixels, so tiny parts still cover a few pixels
-        # {source dataset: set of parts it annotates} (Animal_Parts.PART_GROUPS): gives presence_mask; its keys
-        # are the dataset names, found in each image path (source_of)
-        assert annotated_parts is not None, "ImageDataset_Parts needs annotated_parts (see data/__init__.py)"
-        self.annotated_parts = annotated_parts
-        # {source dataset: {part: exceptions}} (Animal_Parts.ABSENT_PARTS): parts the dataset does not annotate
-        # but its images cannot show, except those whose file name contains one of the exceptions; they have
-        # no shapes, so part_mask False -> presence label 0 (known_parts)
-        self.absent_parts = absent_parts or {}
+        self.annotated_parts = annotated_parts   # {source dataset: set of parts it annotates}
+        self.absent_parts = absent_parts or {}   # {source dataset: {part: ("all_but" / "only", file-name substrings)}}
+        self.part_radius = part_radius           # {source dataset: {part: sigma multiplier}}
+        self.chain_radius = chain_radius or {}   # {source dataset: {part: sigma multiplier of its "chain" shapes}}
+        self.sigma_frac = sigma_frac    # Gaussian sigma as a fraction of the keypoint extent (animal size)
+        self.min_sigma = min_sigma      # in image pixels, so tiny parts still cover a few pixels
+        # patch floor (default rule only): every drawn part channel gets at least one patch x patch cell of the
+        # transform's Resize output (the ViT patch grid) with mean heatmap >= min_patch_mean (0.5 + a small
+        # margin for the resize / uint8 rounding); if none of its shapes does, one of them gets the smallest
+        # blob that does, see _floor_sigma. None (or no Resize in the transform) turns the floor off.
+        self.min_patch_mean, self.patch = min_patch_mean, patch
+        resize = [t for t in transform.transforms if isinstance(t, T.Resize)] if transform is not None else []
+        self.out_size = tuple(resize[0].size) if resize and not isinstance(resize[0].size, int) else None  # (H, W)
         self.visible_thr = visible_thr  # heatmap peak (1 at the keypoints) a part needs after the transform
-        # part_radius: {dataset: {part: r}} (Animal_Parts.PART_RADIUS), overriding some or all of PART_RADIUS
-        # for that dataset's images; images of a dataset not listed use PART_RADIUS
-        self.part_radius = {ds: {**self.PART_RADIUS, **r} for ds, r in (part_radius or {}).items()}
-        
+        # optional per-shape sigmas (224 px) from Datasets/Animal_Parts/make_part_targets.py (rule: adaptive_sigma.py),
+        # keyed by the path from the source dataset folder on ("AnimalWeb/..."); replaces sigma_frac / part_radius
+        self.sigmas = json.load(open(sigma_file))["images"] if sigma_file else None
         # heatmaps replay the image's transform (same seed) without Normalize; RandomErasing is replayed too
         # but fills with 0, so an erased part loses its target there (fully erased -> all-zero heatmap ->
         # left out of the part losses) instead of asking the model to attend to the grey box
         self.heatmap_transform = T.Compose([self._zero_fill(t) for t in transform.transforms
-                                               if not isinstance(t, T.Normalize)])
-
+                                            if not isinstance(t, T.Normalize)])
         super().__init__(transform=transform, **kwargs)
-        # self.__getitem__( 0, viz=True )
-        # self.__getitem__( 10000, viz=True )
-        # self.__getitem__( 20000, viz=True )
-        # self.__getitem__( 25000, viz=True )
+
+        # import pdb
+        # pdb.set_trace()
+        # self.__getitem__(0, viz=True)
+
 
     @staticmethod
     def _zero_fill(t):
@@ -592,100 +585,160 @@ class ImageDataset_Parts(ImageDataset):
             t.mean = [0.0] * len(t.mean)
         return t
 
-    def source_of(self, img_path):
-        """Source dataset of an image: Animal_Parts paths are <root>/<dataset>/<image path in the dataset>, so
-        the last path component that is a dataset name (annotated_parts' keys)."""
-        for part in reversed(os.path.normpath(img_path).split(os.sep)):
-            if part in self.annotated_parts:
-                return part
+    def split_path(self, img_path):
+        """-> (source dataset, image path from the source dataset folder on, e.g. "AnimalWeb/.../x.jpg")."""
+        comps = os.path.normpath(img_path).split(os.sep)
+        for i in range(len(comps) - 1, -1, -1):
+            if comps[i] in self.annotated_parts:
+                return comps[i], "/".join(comps[i:])
         raise ValueError(f"no dataset name of {sorted(self.annotated_parts)} in the image path {img_path}")
 
-    def dataset_parts(self, img_path):
-        """Parts the image's source dataset annotates: a dataset property, independent of the image's labels."""
-        return self.annotated_parts[self.source_of(img_path)]
+    def source_of(self, img_path):
+        return self.split_path(img_path)[0]
 
     def known_parts(self, img_path):
         """Parts with a known presence label for the image: those its dataset annotates, plus those the image
-        cannot show (absent_parts of its dataset, unless its file name contains one of the part's exceptions)."""
+        cannot show (absent_parts of its dataset: ("all_but", names) every image whose file name matches none of
+        names, ("only", names) those matching one)."""
         source = self.source_of(img_path)
         name = os.path.basename(img_path).lower()
-        absent = {p for p, exceptions in self.absent_parts.get(source, {}).items()
-                  if not any(e in name for e in exceptions)}
+        absent = {p for p, (mode, names) in self.absent_parts.get(source, {}).items()
+                  if any(n in name for n in names) == (mode == "only")}
         return self.annotated_parts[source] | absent
 
-    def radius_of(self, img_path):
-        """{part: sigma multiplier} for the image (its source dataset's)."""
-        return self.part_radius.get(self.source_of(img_path), self.PART_RADIUS)
+    @staticmethod
+    def _patch_mean_1d(a, s, patch):
+        """Mean over a patch-wide cell of a 1D Gaussian exp(-x^2 / 2 s^2) whose centre is a px from the cell's
+        left edge (0 <= a <= patch inside the cell)."""
+        k = np.sqrt(2) * s
+        return s * np.sqrt(np.pi / 2) / patch * (erf(a / k) + erf((patch - a) / k))
 
-    def generate_heatmap(self, img, _parts, img_path=None):
+    def _floor_sigma(self, pts, kind, sigma, sx, sy):
+        """Patch floor of one shape. pts (n, 2) and sigma in original pixels; sx, sy: Resize scale per axis.
+        A point of the shape at offset (ax, ay) inside its output patch gives that patch a mean of at least
+        _patch_mean_1d(ax, sigma_x) * _patch_mean_1d(ay, sigma_y) (the shape's blob >= that point's blob; points:
+        the vertices and every <= 2 output px along the chain / outline). If none reaches
+        min_patch_mean with the shape's own sigma (sigma * sx, sigma * sy at the output), -> the smallest
+        isotropic output-pixel sigma with which the best point does (5.1 px at a patch centre .. 10.2 at a
+        corner, for 0.5), else 0 (no floor)."""
+        if not self.min_patch_mean or self.out_size is None:
+            return 0.0
+        P, tau, pm = self.patch, self.min_patch_mean, self._patch_mean_1d
+        if len(pts) > 1:  # points along the shape, ordered as viz_parts.shape_dist draws it
+            closed = kind != "chain" and len(pts) > 2
+            if closed:
+                c = pts.mean(0)
+                pts = pts[np.argsort(np.arctan2(pts[:, 1] - c[1], pts[:, 0] - c[0]))]
+            ends = np.concatenate([pts, pts[:1]]) if closed else pts
+            seg = [p + np.linspace(0, 1, int(np.hypot(*((q - p) * (sx, sy))) // 2) + 2)[:, None] * (q - p)
+                   for p, q in zip(ends[:-1], ends[1:])]
+            pts = np.concatenate(seg)
+        # output pixel i spans [i, i + 1) in these coordinates (PIL maps pixel centres (x + 0.5) * scale); a point
+        # on / past the image border is measured from the nearest patch inside (a < 0 or > P: the formula holds)
+        u = (pts + 0.5) * (sx, sy)
+        ax, ay = (u - np.floor(np.clip(u, 0, np.array(self.out_size[::-1]) - 1e-3) / P) * P).T
+        if (pm(ax, sigma * sx, P) * pm(ay, sigma * sy, P)).max() >= tau:
+            return 0.0
+        lo, hi = np.full(len(pts), 0.1), np.full(len(pts), 4.0 * P)
+        for _ in range(30):  # bisection; the patch mean grows with sigma
+            mid = (lo + hi) / 2
+            ok = pm(ax, mid, P) * pm(ay, mid, P) >= tau
+            hi, lo = np.where(ok, mid, hi), np.where(ok, lo, mid)
+        return float(hi.min())
+
+    def generate_heatmap(self, img, _parts, img_path):
         """img: PIL image; _parts: {part: [(kind, animal, (n, 2) points), ...]} in img pixels.
-        Returns one 3-channel PIL image per part in self.parts, grey (R = G = B = 255 * heatmap, the max over
-        the part's shape blobs, Datasets/VIZ_BODY_PARTS/utils.py gaussian_from_shape), so it takes the same
-        transform as img. Parts with no shape all share one black image.
-        sigma = sigma_frac * the animal's keypoint extent (at least min_sigma) * radius_of(img_path)[part]."""
+        -> {channel index in self.parts: (H, W) float32 heatmap in [0, 1]} for the parts with a drawn shape, the max
+        over the part's shape blobs (Datasets/Animal_Parts/VIZ_BODY_PARTS/utils.py gaussian_from_shape).
+        sigma = sigma_frac * the animal's keypoint extent (>= min_sigma) * part_radius[source][part] (chain shapes:
+        chain_radius[source][part] when given, a line along the limb instead of a blob), or the per-shape sigma
+        of sigma_file when given. Default rule only: a part channel none of whose shapes fills one output patch
+        to min_patch_mean gets a floor blob on one shape (isotropic at the output size, _floor_sigma), max with
+        that shape's own blob."""
         W, H = img.size
-        shapes = [(name, kind, a, pts[np.isfinite(pts).all(1)])  # drop NaN points
-                  for name, items in _parts.items() if name in self.parts for kind, a, v in items
-                  for pts in [np.asarray(v, dtype=np.float32).reshape(-1, 2)]]
-        shapes = [sh for sh in shapes if len(sh[3])]
-
-        # sigma per animal from all its keypoints (no bbox in AnimalWeb; one photo can hold several)
-        extent = {}
-        for _, _, a, pts in shapes:
-            extent[a] = np.concatenate([extent[a], pts]) if a in extent else pts
-        base_sigma = {a: max(self.min_sigma, self.sigma_frac * float(np.hypot(*np.ptp(p, 0))))
-                      for a, p in extent.items()}
-
-        radius = self.radius_of(img_path)
+        source, rel = self.split_path(img_path)
+        sig = self.sigmas[rel] if self.sigmas is not None else None
+        shapes = []  # every annotated shape: the animal extent must not depend on which parts are trained
+        for name, items in _parts.items():
+            for k, (kind, a, v) in enumerate(items):
+                pts = np.asarray(v, dtype=np.float32).reshape(-1, 2)
+                pts = pts[np.isfinite(pts).all(1)]
+                if len(pts):
+                    shapes.append((name, kind, a, pts, sig[name][k] if sig else None))
+        if sig is None:  # sigma = sigma_frac * the animal's keypoint extent (>= min_sigma) * part radius
+            extent = {}
+            for _, _, a, pts, _ in shapes:
+                extent[a] = np.concatenate([extent[a], pts]) if a in extent else pts
+            base = {a: max(self.min_sigma, self.sigma_frac * float(np.hypot(*np.ptp(p, 0)))) for a, p in extent.items()}
+            radius, chain = self.part_radius[source], self.chain_radius.get(source, {})
+            shapes = [(n, kd, a, p, base[a] * (chain[n] if kd == "chain" and n in chain else radius.get(n, 1.0)))
+                      for n, kd, a, p, _ in shapes]
+            sx, sy = (self.out_size[1] / W, self.out_size[0] / H) if self.out_size else (1.0, 1.0)
+            floor = [self._floor_sigma(p, kd, s, sx, sy) if n in self.parts else 0.0 for n, kd, _, p, s in shapes]
+            # the floor is per part channel: none if one of its shapes already fills a patch, else only on the
+            # shape that needs the smallest floor sigma (the other eye / legs / animals keep their own blobs)
+            for name in {n for n, *_ in shapes}:
+                ks = [k for k, sh in enumerate(shapes) if sh[0] == name]
+                keep = min(ks, key=lambda k: floor[k]) if all(floor[k] for k in ks) else None
+                for k in ks:
+                    floor[k] = floor[k] if k == keep else 0.0
+        else:            # sigma224 -> original pixels
+            scale = math.sqrt(224 / W * 224 / H)  # TODO: use the configured IMG_HEIGHT/WIDTH
+            shapes = [(n, kd, a, p, s / scale) for n, kd, a, p, s in shapes]
+            floor = [0.0] * len(shapes)
         maps = {}
-        for name, kind, a, pts in shapes:
-            sigma = base_sigma[a] * radius.get(name, 1.0)
+        for (name, kind, a, pts, sigma), f in zip(shapes, floor):
+            if name not in self.parts:
+                continue
             # blob only in a window of 4 sigma around the shape: beyond it exp(-8) < 0.5 / 255, 0 in uint8
-            x0, y0 = np.maximum(np.floor(pts.min(0) - 4 * sigma).astype(int), 0)
-            x1, y1 = np.minimum(np.ceil(pts.max(0) + 4 * sigma).astype(int) + 1, (W, H))
+            r = np.maximum(4 * sigma, (4 * f / sx, 4 * f / sy)) if f else 4 * sigma
+            x0, y0 = np.maximum(np.floor(pts.min(0) - r).astype(int), 0)
+            x1, y1 = np.minimum(np.ceil(pts.max(0) + r).astype(int) + 1, (W, H))
             if x0 >= x1 or y0 >= y1:
                 continue
             yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
-            hm = maps.setdefault(name, np.zeros((H, W), np.float32))
-            np.maximum(hm[y0:y1, x0:x1], viz_parts.gaussian_from_shape(xx, yy, pts, sigma, kind),
-                       out=hm[y0:y1, x0:x1])
-        black = Image.new("RGB", (W, H))
-        heatmaps = []
-        for name in self.parts:
-            if name not in maps:
-                heatmaps.append(black)
-                continue
-            grey = Image.fromarray(np.round(maps[name] * 255).astype(np.uint8))  # "L"
-            heatmaps.append(Image.merge("RGB", (grey, grey, grey)))
-        return heatmaps
+            hm = maps.setdefault(self.parts.index(name), np.zeros((H, W), np.float32))
+            blob = viz_parts.gaussian_from_shape(xx, yy, pts, sigma, kind)
+            if f:  # patch floor: the same shape at output-pixel distances (isotropic after the Resize)
+                s = np.array([sx, sy], np.float32)
+                np.maximum(blob, viz_parts.gaussian_from_shape(xx * sx, yy * sy, pts * s, f, kind), out=blob)
+            np.maximum(hm[y0:y1, x0:x1], blob, out=hm[y0:y1, x0:x1])
+        return maps
+
+    def transform_heatmap(self, maps, seed, size):
+        """Replays the image transform (seed, RandomErasing filling 0) on the heatmaps, as uint8 images packed three
+        parts per RGB image (PIL resizes each channel on its own); parts with no blob stay all-zero."""
+        out = torch.zeros(len(self.parts), *size)
+        chans = sorted(maps)
+        for i in range(0, len(chans), 3):
+            c = chans[i:i + 3]
+            rgb = np.stack([maps[j] for j in c] + [maps[c[0]]] * (3 - len(c)), -1)
+            set_seed(seed)
+            out[c] = self.heatmap_transform(Image.fromarray(np.round(rgb * 255).astype(np.uint8)))[:len(c)]
+        return out
 
     def __getitem__(self, index, viz=False):
         img_path, pid, camid, clothes_id, _parts = self.dataset[index]
         img = read_image(img_path, self.grey_scale)
         cloth_id_batch = torch.tensor(clothes_id, dtype=torch.int64)
+        maps = self.generate_heatmap(img, _parts, img_path)
+        known = self.known_parts(img_path)
+        presence_mask = torch.tensor([p in known for p in self.parts])
 
-        heatmaps = self.generate_heatmap(img, _parts, img_path)  # P 3-channel PIL images
-        presence_mask = torch.tensor([p in self.known_parts(img_path) for p in self.parts])
-
-        seed = random.randint(0, 2**31 - 1)  # new draw per sample, replayed for every heatmap
+        seed = random.randint(0, 2**31 - 1)  # one draw per sample, replayed for the heatmaps
         set_seed(seed)
         img = self.transform(img)
-        done = {}  # parts sharing one image (the black one) are transformed once: same seed, same input
-        for hm in heatmaps:
-            if id(hm) not in done:
-                set_seed(seed)
-                done[id(hm)] = self.heatmap_transform(hm)[:1]
-        heatmap = torch.cat([done[id(hm)] for hm in heatmaps], 0)
-        # visible after the transform: annotated (non-zero heatmap only then) and the keypoints survived the
-        # crop / RandomErasing (the heatmap transform replays them; erasing fills 0)
-        part_mask = heatmap.flatten(1).amax(1) >= self.visible_thr
-
+        heatmap = self.transform_heatmap(maps, seed, img.shape[-2:])
+        # visible after the transform: the part has a drawn shape (a part with no shapes is all-zero and always
+        # False, whatever visible_thr) and the keypoints survived the crop / RandomErasing (the heatmap
+        # transform replays them; erasing fills 0)
+        drawn = torch.tensor([i in maps for i in range(len(self.parts))])
+        part_mask = drawn & (heatmap.flatten(1).amax(1) >= self.visible_thr)
         if viz:
             save_image(overlay_heatmap(img, heatmap, part_mask, PART_COLORS=self.PART_COLORS), "temp2.png")
-        
         meta = {"heatmap": heatmap, "part_mask": part_mask, "presence_mask": presence_mask}
         if self.return_index:
-            return img, pid,camid, clothes_id,cloth_id_batch, meta, index
-        return img, pid,camid, clothes_id,cloth_id_batch, meta
+            return img, pid, camid, clothes_id, cloth_id_batch, meta, index
+        return img, pid, camid, clothes_id, cloth_id_batch, meta
     
 

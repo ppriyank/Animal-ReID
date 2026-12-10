@@ -190,10 +190,14 @@ def build_dataloader(config, local_rank=None, teacher_mode=None, eval_mode=None)
             kwargs['Parts'] = config.DATA.PARTS
             # heatmap blob size per source dataset (Animal_Parts.PART_RADIUS)
             kwargs['part_radius'] = dataset.PART_RADIUS
+            kwargs['chain_radius'] = dataset.CHAIN_RADIUS  # Animal_Pose legs drawn as lines, not blobs
             # parts each source dataset annotates (a dataset property): presence loss only on those
             kwargs['annotated_parts'] = {ds: set(groups) for ds, groups in dataset.PART_GROUPS.items()}
             # plus parts its images cannot show (e.g. Wings outside CUB and the AnimalWeb penguins): label 0
             kwargs['absent_parts'] = dataset.ABSENT_PARTS
+            # optional per-shape adaptive sigmas (Datasets/Animal_Parts/part_sigma.json, make_part_targets.py);
+            # replaces sigma_frac * extent * part_radius
+            kwargs['sigma_file'] = config.DATA.PART_SIGMA_FILE or None
             if config.DATA.SAMPLER == 'softmax_triplet_parts_id': 
                 # every batch covers every part (rare ones such as Wings); P x K identities as the default
                 train_sampler = DistributedPartIdentitySampler(

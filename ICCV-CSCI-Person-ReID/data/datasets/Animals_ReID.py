@@ -170,7 +170,7 @@ class Animal_Parts(object):
 
     self.train / self.test: (image_path, pid, cam_id, clothes_id=0, parts) with
         parts = {part: [(kind, animal, (n, 2) float32 array of (x, y)), ...]}: one entry per shape of the
-        part ("point" / "chain" / "polygon", see to_shapes); `animal` indexes the animal in the image.
+        part ("point" / "chain" / "polygon", see group_parts); `animal` indexes the animal in the image.
         A part the source dataset labels but that is not visible maps to []; a part it never labels is absent.
     self.pid2name[pid] = (dataset, name); self.pid_ranges[dataset] = (first pid, last pid).
     """
@@ -206,33 +206,72 @@ class Animal_Parts(object):
         },
     }
 
-    # parts a source dataset never labels but that its images cannot show: {dataset: {part: exceptions}}, where
-    # exceptions are lowercase substrings of the image file name marking the images that can show the part
-    # (() = none can). Outside the exceptions the presence label is known to be 0, so ImageDataset_Parts counts
-    # the part as annotated there (presence_mask True, no shapes -> part_mask False -> presence label 0) instead
-    # of leaving it out of the presence loss; in the exceptions it stays unknown (left out).
-    # Animal_Pose (cat, cow, dog, horse, sheep) and DogFLW (dogs) have no wings at all. AnimalWeb's 350
-    # species are mammals and two reptiles except 11 penguins (775 train / 193 test images), which have
-    # wings; its file names are <species>_<n>.jpg, e.g. "emperorpenguin_12.jpg".
+    # parts a source dataset never labels but that (some of) its images cannot show: {dataset: {part: (mode, names)}},
+    # names = lowercase substrings of the image file name:
+    #   ("all_but", names): no image of the dataset shows the part, except those matching names ((): none does)
+    #   ("only", names):    only the images matching names cannot show it
+    # Where the part cannot be shown its presence label is known to be 0, so ImageDataset_Parts counts it as
+    # annotated there (presence_mask True, no shapes -> part_mask False -> presence label 0); elsewhere it stays
+    # unknown and is left out of the presence loss. The Animal_Pose bird photos come from their VOC Annotations xml.
+    # - Wings: Animal_Pose (cat, cow, dog, horse, sheep) and DogFLW (dogs) have none, but 17 Animal_Pose VOC
+    #   photos also show a bird (VOC Annotations xml), so their Wings label is unknown. AnimalWeb's 350 species
+    #   are mammals and two reptiles except 11 penguins (775 train / 193 test images); its file names are
+    #   <species>_<n>.jpg, e.g. "emperorpenguin_12.jpg".
+    # - Ear (external ears): none in CUB birds, nor in these AnimalWeb species: the true seals ("seal_" matches
+    #   "harbourseal_3.jpg" but not the eared "californiansealion_3.jpg"), walrus, penguins, caiman, gharial,
+    #   dugong, platypus, echidna.
     ABSENT_PARTS = {
-        "Animal_Pose": {"Wings": ()},
-        "DogFLW":      {"Wings": ()},
-        "AnimalWeb":   {"Wings": ("penguin",)},
+        "Animal_Pose": {"Wings": ("all_but", (
+            "2008_002150", "2008_004763", "2008_005601", "2008_007319", "2008_007486", "2009_003677",
+            "2010_001715", "2010_002168", "2010_002955", "2010_003028", "2010_004431", "2010_005452",
+            "2010_005993", "2011_000548", "2011_000834", "2011_002347", "2011_002464"))},
+        "DogFLW":      {"Wings": ("all_but", ())},
+        "AnimalWeb":   {"Wings": ("all_but", ("penguin",)),
+                        "Ear":   ("only", ("seal_", "walrus_", "penguin_", "caiman_", "gharial_", "dugong_",
+                                           "platypus_", "echidna_"))},
+        "CUB-200-2011": {"Ear": ("all_but", ())},
     }
 
     # per source dataset, multiplier on the heatmap Gaussian sigma of each part (data/dataset_loader.py
     # ImageDataset_Parts: sigma = sigma_frac * the animal's keypoint extent (>= min_sigma) * PART_RADIUS[ds][part]).
-    # Every dataset uses the original global multipliers (ImageDataset_Parts.PART_RADIUS: Eyes 2.0, Mouth 1.5,
+    # Every dataset uses the original global multipliers (Eyes 2.0, Mouth 1.5,
     # Ear 2.0, Tail 1.5, Legs 1.5, Wings 2.5), which trained well (90% pointing at 7f918c7). The per-dataset
     # values tried after that (e.g. CUB Eyes 0.9) shrank CUB / Animal_Pose eye and beak regions below one
     # 16 px patch. The only exception is AnimalWeb: its extent is the face, so its Eyes / Mouth blobs were the
     # smallest of all (median sigma 3.4 / 2.6 px at 224 px with the original values); 4.5 brings them to about
-    # 8 px, a region of ~2 patches. Check with Datasets/VIZ_BODY_PARTS/debug_parts/sigma_stats.py after changing them.
+    # 8 px, a region of ~2 patches. DogFLW is the other exception: its parts are outline polygons (ears, eyes,
+    # nose / mouth) filled with 1 inside, so sigma is only the halo around the outline; with 2.0 / 1.5 (median
+    # sigma ~12 px at 224) the ear blobs were several times the ear. 0.6 (median ~3.5 px) keeps a thin halo.
+    # Parts still too small for one 16 px patch (DogFLW eyes, distant Animal_Pose / CUB heads) are raised by
+    # the loader's patch floor (ImageDataset_Parts min_patch_mean), not here.
+    # Only the default rule uses them: with DATA.PART_SIGMA_FILE (Datasets/Animal_Parts/part_sigma.json, rule in
+    # Datasets/Animal_Parts/adaptive_sigma.py, written by Datasets/Animal_Parts/make_part_targets.py) they are unused.
     PART_RADIUS = {
         "AnimalWeb":    {"Eyes": 4.5, "Mouth": 4.5},
         "Animal_Pose":  {"Eyes": 2.0, "Mouth": 1.5, "Ear": 2.0, "Tail": 1.5, "Legs": 1.5},
-        "DogFLW":       {"Eyes": 2.0, "Mouth": 1.5, "Ear": 2.0},
+        "DogFLW":       {"Eyes": 0.6, "Mouth": 0.6, "Ear": 0.6},
         "CUB-200-2011": {"Eyes": 2.0, "Mouth": 1.5, "Tail": 1.5, "Legs": 1.5, "Wings": 2.5},
+    }
+
+    # pid name of a csv row, per dataset (norm_name is applied after): AnimalWeb = species (file name
+    # <species>_<n>.jpg, all the photo's faces are one species); Animal_Pose has no breed / identity labels,
+    # so every photo is its own individual: first animal's category + file stem, e.g. "catca103"; DogFLW =
+    # breed, the ImageNet synset in the file name ("dogn02085620"); CUB = class folder, number kept in front
+    # so pids follow the official class order ("001.Black_footed_Albatross" -> "001blackfootedalbatross")
+    PID_NAME = {
+        "AnimalWeb":    lambda r: r["species"].split("|")[0],
+        "Animal_Pose":  lambda r: r["species"].split("|")[0] + os.path.basename(r["id"]),
+        "DogFLW":       lambda r: "dog" + r["id"],
+        "CUB-200-2011": lambda r: r["id"],
+    }
+
+    # per source dataset, sigma multiplier for the "chain" shapes of a part, in place of PART_RADIUS: a chain
+    # (Animal_Pose leg: elbow -> knee -> paw) is drawn as a line about one 16 px patch wide along the limb
+    # instead of a blob. With PART_RADIUS Legs 1.5 sigma was ~0.29 x the leg length (median 12.6 px at 224),
+    # so the >= 0.5 band was ~0.7 x the leg length wide and the four legs merged into one blob. Legs left as a
+    # single point (only the paw visible; every CUB leg) keep PART_RADIUS.
+    CHAIN_RADIUS = {
+        "Animal_Pose": {"Legs": 0.75},
     }
 
     @staticmethod
@@ -240,7 +279,7 @@ class Animal_Parts(object):
         # repo root (Animal-ReID/): 4 levels above this file
         return "/".join(os.path.realpath(__file__).split("/")[:-4])
 
-    def __init__(self, root=None, img_folder=None, retain_box=None, test_mode=None, datasets=None, **kwargs):
+    def __init__(self, root=None, datasets=None, **kwargs):
         datasets = list(datasets or self.DATASETS)
         unknown = set(datasets) - set(self.DATASETS)
         assert not unknown, f"unknown datasets {sorted(unknown)}; choices {self.DATASETS}"
@@ -269,23 +308,16 @@ class Animal_Parts(object):
     def _parse(self, root):
         self.train, self.test = [], []
         self.pid2name, self.pid_ranges = [], {}
-        loaders = {
-            "AnimalWeb": self.process_animal_web,
-            "Animal_Pose": self.process_animal_pose,
-            "DogFLW": self.process_DogFLW,
-            "CUB-200-2011": self.process_CUB_200_2011,
-        }
         for name in self.DATASETS:
-            csv_dir = os.path.join(self.process_root(), *self.CSV_DIR, name)
             splits = []
             for split in ("train", "test"):
-                path = os.path.join(csv_dir, f"{split}.csv")
+                path = os.path.join(self.process_root(), *self.CSV_DIR, name, f"{split}.csv")
                 assert os.path.isfile(path), (f"{path} not found; generate it with "
                                               f"`python Datasets/split.py --out Datasets/ --only {name}`")
                 df = pd.read_csv(path, dtype=str, keep_default_na=False)
-                samples = loaders[name](df)
                 # image paths in the csv are relative to the dataset folder under the data root
-                splits.append([(os.path.join(root, name, img), n, parts) for img, n, parts in samples])
+                splits.append([(os.path.join(root, name, img), n, parts)
+                               for img, n, parts in self.group_parts(df, name)])
             train, test = self.assign_pids(name, *splits)
             self.train.extend(train)
             self.test.extend(test)
@@ -295,83 +327,30 @@ class Animal_Parts(object):
         self.train = [(img, pid, cam_id, 0, parts) for cam_id, (img, pid, parts) in enumerate(self.train)]
         self.test = [(img, pid, n_train + i, 0, parts) for i, (img, pid, parts) in enumerate(self.test)]
 
-    # ------------------------------------------------------------------ per-dataset grouping
-    def process_animal_web(self, df):
-        # pid = species, from the file name <species>_<n>.jpg (one entry per face; all the same species)
-        return self.group_parts(df, "AnimalWeb", lambda r: self.norm_name(self.head(r["species"])))
-
-    def process_animal_pose(self, df):
-        # no breed or identity labels (only dog / cat / sheep / horse / cow): every photo is its own
-        # individual, named after its first animal's category and the file stem, e.g. "catca103"
-        return self.group_parts(
-            df, "Animal_Pose",
-            lambda r: self.norm_name(self.head(r["species"]) + os.path.basename(r["id"])))
-
-    def process_DogFLW(self, df):
-        # pid = breed: the ImageNet / Stanford Dogs synset in the file name, e.g. "dogn02085620"
-        return self.group_parts(df, "DogFLW", lambda r: self.norm_name("dog" + r["id"]))
-
-    def process_CUB_200_2011(self, df):
-        # pid = species, the class folder ("001.Black_footed_Albatross" -> "001blackfootedalbatross"); the
-        # number stays in front so pids follow the official class order 001..200
-        return self.group_parts(df, "CUB-200-2011", lambda r: self.norm_name(r["id"]))
-
-    def group_parts(self, df, dataset, name_fn):
-        """csv rows -> [(image relative to the dataset folder, pid name, parts)], parts grouped by
-        PART_GROUPS[dataset] (see to_shapes), one animal index per "|" entry."""
+    def group_parts(self, df, dataset):
+        """csv rows -> [(image relative to the dataset folder, pid name, parts)], parts = {part: [(kind,
+        animal, (n, 2) float32 array of (x, y)), ...]} grouped by PART_GROUPS[dataset], one animal index per
+        "|" entry, every part of the dataset present ([] if no visible shape). Points with v == 0 or non-finite
+        coordinates are dropped; a shape left with fewer points degrades (polygon < 3 -> chain, 1 -> point)."""
         groups = self.PART_GROUPS[dataset]
-        cols = sorted({c for shapes in groups.values() for _, c in shapes})
-        missing = [c for c in cols if c not in df.columns]
-        assert not missing, f"{dataset}: csv lacks the part columns {missing}"
+        missing = {c for shapes in groups.values() for _, c in shapes} - set(df.columns)
+        assert not missing, f"{dataset}: csv lacks the part columns {sorted(missing)}"
         out = []
         for r in df.to_dict("records"):
-            per_col = {c: r[c].split(self.ANIMAL_SEP) for c in cols}
-            n_animals = {len(v) for v in per_col.values()}
-            assert len(n_animals) == 1, f"{dataset}: {r['image']} has a different number of animals per column"
-            per_animal = [self.to_shapes({c: self.parse_points(v[a]) for c, v in per_col.items()}, groups, a)
-                          for a in range(n_animals.pop())]
-            parts = self.merge_animals(per_animal)
-            out.append((r["image"], name_fn(r), {p: parts.get(p, []) for p in groups}))
+            n_animals = r["species"].count(self.ANIMAL_SEP) + 1
+            parts = {part: [] for part in groups}
+            for a in range(n_animals):
+                for part, shapes in groups.items():
+                    for kind, col in shapes:
+                        cells = r[col].split(self.ANIMAL_SEP)
+                        assert len(cells) == n_animals, f"{dataset}: {r['image']} {col} has {len(cells)} animals"
+                        k = np.array(cells[a].replace(";", ",").split(","), dtype=np.float64).reshape(-1, 3)
+                        k = k[np.isfinite(k[:, :2]).all(1) & (k[:, 2] > 0), :2].astype(np.float32)
+                        if len(k):
+                            kd = "point" if len(k) == 1 else "chain" if kind == "polygon" and len(k) < 3 else kind
+                            parts[part].append((kd, a, k))
+            out.append((r["image"], self.norm_name(self.PID_NAME[dataset](r)), parts))
         return out
-
-    # ------------------------------------------------------------------ helpers
-    @classmethod
-    def head(cls, value):
-        """First animal's entry of a merged column."""
-        return value.split(cls.ANIMAL_SEP)[0]
-
-    @staticmethod
-    def parse_points(cell):
-        """'x,y,v;x,y,v;...' (split.py add_parts) -> (n, 3) float32 array."""
-        return np.array([[float(c) for c in p.split(",")] for p in cell.split(";")], dtype=np.float32).reshape(-1, 3)
-
-    @staticmethod
-    def to_shapes(columns, part_groups, animal=0):
-        """columns: {csv column: (n, 3) [x, y, v] array} of one animal; part_groups: {part: [(kind, column), ...]}.
-        Returns {part: [(kind, animal, (n, 2) float32 array), ...]}, one entry per shape with a visible point.
-        Points with v == 0 or non-finite coordinates are dropped; a shape left with fewer points degrades
-        (polygon < 3 -> chain, 1 point -> point); a part with no visible shape maps to []."""
-        out = {}
-        for part, shapes in part_groups.items():
-            out[part] = []
-            for kind, col in shapes:
-                k = columns[col]
-                k = k[np.isfinite(k[:, :2]).all(1) & (k[:, 2] > 0), :2]
-                if not len(k):
-                    continue
-                kd = kind if (kind != "polygon" or len(k) >= 3) else "chain"
-                kd = "point" if len(k) == 1 else kd
-                out[part].append((kd, animal, k.copy()))
-        return out
-
-    @staticmethod
-    def merge_animals(per_animal):
-        # [{part: [shapes]}, ...] (one dict per animal) -> {part: [shapes of all animals]}
-        merged = {}
-        for d in per_animal:
-            for part, shapes in d.items():
-                merged.setdefault(part, []).extend(shapes)
-        return merged
 
     @staticmethod
     def norm_name(name):

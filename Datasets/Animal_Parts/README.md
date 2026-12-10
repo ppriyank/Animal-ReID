@@ -12,6 +12,8 @@ used by `Animal_Parts` / `ImageDataset_Parts` in `ICCV-CSCI-Person-ReID`. Method
 - `make_part_targets.py` writes `part_sigma.json`, the heatmap dump, and `sanity/` (`sanity.txt` + 4 PNGs).
 - `VIZ_BODY_PARTS/<dataset>.py` defines each dataset's keypoint groups (`PART_GROUPS`, read by `split.py`)
   and draws keypoint / heatmap figures; `utils.py` holds the shape-to-Gaussian code the loader uses.
+- `VIZ_BODY_PARTS/coarse_grid.py` draws one adaptive-sigma heatmap example per coarse animal group, one grid per dataset
+  -> `sanity/coarse_<dataset>.png` (~25 s, run after `make_part_targets.py`).
 
 ## Run (from the repo root, data root `/data/priyank/synthetic/Animals`)
 

@@ -288,4 +288,5 @@ _C.TRAIN.PART_KL_SMOOTH = 0.2
 _C.TRAIN.PART_SCORE_WT = 1.0     # weight of the score's own BCE loss; 0 = off (equal part weights)
 _C.TRAIN.PART_SCORE_GAMMA = 2.0  # sharpness of the weighting; 0 = equal weights (score still trained)
 _C.TRAIN.PART_SCORE_LR = 1e-2    # constant Adam lr of Parts_score (own optimizer, not grad-clipped)
+_C.TRAIN.SELECT_PARTS = None 
 
