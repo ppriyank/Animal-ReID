@@ -198,6 +198,10 @@ def build_dataloader(config, local_rank=None, teacher_mode=None, eval_mode=None)
             # optional per-shape adaptive sigmas (Datasets/Animal_Parts/part_sigma.json, make_part_targets.py);
             # replaces sigma_frac * extent * part_radius
             kwargs['sigma_file'] = config.DATA.PART_SIGMA_FILE or None
+            # optional zoom on the annotated animal (ImageDataset_Parts.crop_to_parts); 0 = whole image
+            kwargs['part_crop'] = config.DATA.PART_CROP
+            kwargs['part_crop_min'] = config.DATA.PART_CROP_MIN
+            kwargs['part_crop_prob'] = config.DATA.PART_CROP_PROB
             if config.DATA.SAMPLER == 'softmax_triplet_parts_id': 
                 # every batch covers every part (rare ones such as Wings); P x K identities as the default
                 train_sampler = DistributedPartIdentitySampler(

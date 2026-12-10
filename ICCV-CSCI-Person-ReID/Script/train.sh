@@ -1,12 +1,12 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_97
+#SBATCH --job-name=M_105
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
-#SBATCH -C gmem48 --gres=gpu:2 --mem-per-cpu=6G 
+#SBATCH -C gmem32 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
-####SBATCH -p gpu --qos=day
+#SBATCH -p gpu --qos=day
 
 #####SBATCH -c8
 ####SBATCH -C gmemT48 --gres=gpu:turing:2
@@ -127,6 +127,9 @@ BASE_LR=4e-5
 (( BATCH % NUM_INSTANCES == 0 )) || { echo "BATCH ($BATCH) must be divisible by NUM_INSTANCES ($NUM_INSTANCES)"; exit 1; }
 SOLVER_ARGS="DATA.BATCH_SIZE $BATCH DATA.NUM_INSTANCES $NUM_INSTANCES SOLVER.WARMUP_EPOCHS $WARMUP TRAIN.PART_DRAIN_WT 0.01 SOLVER.LOG_PERIOD $LOG"
 
+SIGMA=~/Animal-ReID/Datasets/Animal_Parts/part_sigma.json
+CROP="DATA.PART_CROP 0.5 DATA.PART_CROP_MIN 0.0 DATA.PART_CROP_PROB 0.8"
+
 
 
 
@@ -215,11 +218,6 @@ TRAIN_PARTS_LORA() {
     done
 }
 
-
-
-
-
-### ReID 
 TRAIN_LORA() {
     local NAME=$1
     local VAR=$2
@@ -233,42 +231,50 @@ TRAIN_LORA() {
 
 
     
-    
-
-
-
-
-
 # ######### vanilla
 # NAME=Dv3-Parts 
-# # TRAIN $NAME "" 
-# # EVAL $NAME
+# TRAIN $NAME "" 
+# EVAL $NAME 
 # TRAIN_LORA $NAME "" 
 
+# ######### vanilla + Crop + Sgima
+NAME=Dv3-Parts-AdaSigma-Crop 
+TRAIN $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
+EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
+
+
 ######### vanilla
-# NAME=Dv3-Parts-Sampled 
+NAME=Dv3-Parts-Sampled 
 # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id " 
 # EVAL $NAME
 # TRAIN_LORA $NAME "" 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
+# TRAIN_LORA $NAME "MODEL.LORA_TRAIN_NORMS True" "Norm+"
 
 ######### No Smoothing
 NAME=Dv3-Parts-NoSmo 
 # TRAIN $NAME "TRAIN.PART_KL_SMOOTH 0.0 "
 # EVAL $NAME 
 # TRAIN_LORA $NAME "" 
-TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
+# TRAIN_LORA $NAME "MODEL.LORA_TRAIN_NORMS True" "Norm+"
 
-######### no parts score + Sampling     
-# NAME=Dv3-Parts-No_PtScore_Sampled
-# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 "
-# EVAL $NAME
-# TRAIN_LORA $NAME "" 
 
-######### no parts score     
-# NAME=Dv3-Parts-No_PtScore
+######## no parts score     
+NAME=Dv3-Parts-No_PtScore
 # TRAIN $NAME "TRAIN.PART_SCORE_WT 0.0"
 # EVAL $NAME
 # TRAIN_LORA $NAME "" 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
+# TRAIN_LORA $NAME "MODEL.LORA_TRAIN_NORMS True" "Norm+"
+
+######### no parts score + Sampling     
+NAME=Dv3-Parts-No_PtScore_Sampled
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 "
+# EVAL $NAME
+# TRAIN_LORA $NAME "" 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
+# TRAIN_LORA $NAME "MODEL.LORA_TRAIN_NORMS True" "Norm+"
 
 # ######### No CE - No smooth - very small Diversity loss
 # NAME=Dv3-Parts-No-CE_Smo_Div
@@ -286,13 +292,10 @@ TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 
 
 
-
-
 # ######### no parts score + Sampling     
 # NAME=Dv3-Parts-No_PtScore_Smooth_CE_Sampled
 # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
 # EVAL $NAME
-
 
 # ######### No CE - No smooth 
 # NAME=Dv3-Parts-No-CE_Smo
@@ -309,7 +312,6 @@ TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 # Design transofrmer removing class / register token draining completely ... loss funciton in model design 
 # Design transofrmer one spatial patch can belong to only one parts class token 
 # Row 4 visualization is much sharper than row 2
-# Dv3-Parts-No_PtScore_Sampled + No smoothin + No CE + 
 
 
 

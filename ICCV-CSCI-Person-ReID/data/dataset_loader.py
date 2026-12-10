@@ -55,6 +55,7 @@ def _load_viz_body_parts_utils():
 
 
 viz_parts = _load_viz_body_parts_utils()
+_ADAPTIVE_SIGMA = None  # Datasets/Animal_Parts/adaptive_sigma.py, loaded by ImageDataset_Parts.adaptive_sigmas
 
 
 def set_seed(seed):
@@ -547,7 +548,7 @@ class ImageDataset_Parts(ImageDataset):
 
     def __init__(self, Parts, annotated_parts, part_radius, chain_radius=None, absent_parts=None, sigma_file=None,
                  sigma_frac=0.05, min_sigma=4.0, min_patch_mean=0.52, patch=16, visible_thr=0.5, transform=None,
-                 **kwargs):
+                 part_crop=0.0, part_crop_min=0.0, part_crop_prob=1.0, **kwargs):
         self.parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order
         self.annotated_parts = annotated_parts   # {source dataset: set of parts it annotates}
         self.absent_parts = absent_parts or {}   # {source dataset: {part: ("all_but" / "only", file-name substrings)}}
@@ -566,16 +567,19 @@ class ImageDataset_Parts(ImageDataset):
         # optional per-shape sigmas (224 px) from Datasets/Animal_Parts/make_part_targets.py (rule: adaptive_sigma.py),
         # keyed by the path from the source dataset folder on ("AnimalWeb/..."); replaces sigma_frac / part_radius
         self.sigmas = json.load(open(sigma_file))["images"] if sigma_file else None
+        # optional zoom on the animal before the transform (crop_to_parts): square box around all annotated
+        # keypoints grown by part_crop on each side (fraction of the box side; 0 = off, whole image), at least
+        # part_crop_min * the image's shorter side; applied with probability part_crop_prob in train, always in eval
+        self.part_crop, self.part_crop_min, self.part_crop_prob = part_crop, part_crop_min, part_crop_prob
         # heatmaps replay the image's transform (same seed) without Normalize; RandomErasing is replayed too
         # but fills with 0, so an erased part loses its target there (fully erased -> all-zero heatmap ->
         # left out of the part losses) instead of asking the model to attend to the grey box
         self.heatmap_transform = T.Compose([self._zero_fill(t) for t in transform.transforms
                                             if not isinstance(t, T.Normalize)])
         super().__init__(transform=transform, **kwargs)
-
-        # import pdb
-        # pdb.set_trace()
         # self.__getitem__(0, viz=True)
+        # self.__getitem__(200, viz=True)
+        # self.__getitem__(500, viz=True)
 
 
     @staticmethod
@@ -646,7 +650,42 @@ class ImageDataset_Parts(ImageDataset):
             hi, lo = np.where(ok, mid, hi), np.where(ok, lo, mid)
         return float(hi.min())
 
-    def generate_heatmap(self, img, _parts, img_path):
+    def crop_to_parts(self, img, _parts):
+        """-> (cropped img, _parts shifted into it). Square crop (side = keypoint box side * (1 + 2 * part_crop),
+        >= part_crop_min * min(W, H)) centred on the box of all annotated points (every animal), shifted / clipped
+        to stay inside the image. Unchanged when the sample has no finite point."""
+        pts = [np.asarray(v, np.float32).reshape(-1, 2) for items in _parts.values() for _, _, v in items]
+        pts = np.concatenate(pts) if pts else np.zeros((0, 2), np.float32)
+        pts = pts[np.isfinite(pts).all(1)]
+        if not len(pts):
+            return img, _parts
+        W, H = img.size
+        lo, hi = pts.min(0), pts.max(0)
+        side = max(float((hi - lo).max()) * (1 + 2 * self.part_crop), self.part_crop_min * min(W, H), 2.0 * self.patch)
+        cw, ch = min(side, W), min(side, H)
+        cx, cy = (lo + hi) / 2
+        x0 = int(round(min(max(cx - cw / 2, 0), W - cw)))
+        y0 = int(round(min(max(cy - ch / 2, 0), H - ch)))
+        x1, y1 = min(x0 + int(round(cw)), W), min(y0 + int(round(ch)), H)
+        off = np.array([x0, y0], np.float32)
+        parts = {name: [(kind, a, np.asarray(v, np.float32).reshape(-1, 2) - off) for kind, a, v in items]
+                 for name, items in _parts.items()}
+        return img.crop((x0, y0, x1, y1)), parts
+
+    @staticmethod
+    def adaptive_sigmas(_parts, W, H):
+        """Per-shape sigma224 of the part_sigma.json rule (Datasets/Animal_Parts/adaptive_sigma.py RECOMMENDED) for
+        a cropped image, whose json entry (computed on the whole image) no longer applies; ~5-25 ms."""
+        global _ADAPTIVE_SIGMA
+        if _ADAPTIVE_SIGMA is None:  # loaded on first use: adaptive_sigma imports this module
+            import sys
+            ap = osp.join("/".join(osp.realpath(__file__).split("/")[:-3]), "Datasets", "Animal_Parts")
+            if ap not in sys.path:
+                sys.path.insert(0, ap)
+            import adaptive_sigma as _ADAPTIVE_SIGMA
+        return _ADAPTIVE_SIGMA.image_sigmas(_parts, W, H)
+
+    def generate_heatmap(self, img, _parts, img_path, sig=None):
         """img: PIL image; _parts: {part: [(kind, animal, (n, 2) points), ...]} in img pixels.
         -> {channel index in self.parts: (H, W) float32 heatmap in [0, 1]} for the parts with a drawn shape, the max
         over the part's shape blobs (Datasets/Animal_Parts/VIZ_BODY_PARTS/utils.py gaussian_from_shape).
@@ -654,10 +693,11 @@ class ImageDataset_Parts(ImageDataset):
         chain_radius[source][part] when given, a line along the limb instead of a blob), or the per-shape sigma
         of sigma_file when given. Default rule only: a part channel none of whose shapes fills one output patch
         to min_patch_mean gets a floor blob on one shape (isotropic at the output size, _floor_sigma), max with
-        that shape's own blob."""
+        that shape's own blob. sig: a sigma_file entry to use in place of the json's (the image was cropped)."""
         W, H = img.size
         source, rel = self.split_path(img_path)
-        sig = self.sigmas[rel] if self.sigmas is not None else None
+        if sig is None and self.sigmas is not None:
+            sig = self.sigmas[rel]
         shapes = []  # every annotated shape: the animal extent must not depend on which parts are trained
         for name, items in _parts.items():
             for k, (kind, a, v) in enumerate(items):
@@ -721,7 +761,12 @@ class ImageDataset_Parts(ImageDataset):
         img_path, pid, camid, clothes_id, _parts = self.dataset[index]
         img = read_image(img_path, self.grey_scale)
         cloth_id_batch = torch.tensor(clothes_id, dtype=torch.int64)
-        maps = self.generate_heatmap(img, _parts, img_path)
+        sig = None
+        if self.part_crop and (not self.train or random.random() < self.part_crop_prob):
+            img, _parts = self.crop_to_parts(img, _parts)
+            if self.sigmas is not None:  # json sigmas are for the whole image: same rule on the crop
+                sig = self.adaptive_sigmas(_parts, *img.size)
+        maps = self.generate_heatmap(img, _parts, img_path, sig)
         known = self.known_parts(img_path)
         presence_mask = torch.tensor([p in known for p in self.parts])
 

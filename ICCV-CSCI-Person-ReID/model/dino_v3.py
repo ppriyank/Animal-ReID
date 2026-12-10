@@ -505,7 +505,7 @@ class DinoV3_Parts(DinoV3):
 class DinoV3_Parts_LoRA(DinoV3_Parts):
     TRAINABLE = ('head.', 'norm.', 'fc_norm.', 'cls_token', 'reg_token')   # name prefixes trained besides LoRA
 
-    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, specific_parts=None, **kwargs):
+    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, specific_parts=None, train_norms=False, **kwargs):
         # DinoV3_Parts sets new_params=['Parts']; extended below so 'lora' keys may be missing from the hub checkpoint
         super().__init__(qkv_bias=qkv_bias, **kwargs)
         
@@ -525,6 +525,10 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
 
         for name, param in self.named_parameters():
             param.requires_grad = name.startswith(self.TRAINABLE)
+        if train_norms:   # every LayerNorm (incl. block norm1 / norm2), on top of the TRAINABLE prefixes
+            for m in self.modules():
+                if isinstance(m, nn.LayerNorm):
+                    m.requires_grad_(True)
 
         # LoRA layers freeze their own weight / bias: only lora_A / lora_B train
         for blk in self.blocks:
@@ -617,7 +621,7 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
                           parts_score_lr=parts_score_lr,
                           lora_rank=kwargs['config'].MODEL.LORA_RANK, lora_alpha=kwargs['config'].MODEL.LORA_ALPHA,
                           lora_dropout=kwargs['config'].MODEL.LORA_DROPOUT, lora_mlp=kwargs['config'].MODEL.LORA_MLP,
-                          specific_parts=kwargs['config'].TRAIN.SELECT_PARTS, 
+                          specific_parts=kwargs['config'].TRAIN.SELECT_PARTS, train_norms=kwargs['config'].MODEL.LORA_TRAIN_NORMS,
 
                           **kwargs)
 

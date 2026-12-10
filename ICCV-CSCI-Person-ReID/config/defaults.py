@@ -263,6 +263,8 @@ _C.MODEL.LORA_RANK = 8
 _C.MODEL.LORA_ALPHA = 16
 _C.MODEL.LORA_DROPOUT = 0.0
 _C.MODEL.LORA_MLP = False
+# LoRA: also train every LayerNorm (block norm1 / norm2 too, not only the final norm / fc_norm)
+_C.MODEL.LORA_TRAIN_NORMS = False
 
 
 _C.DATA.PARTS = ["Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings"]
@@ -270,6 +272,13 @@ _C.DATA.PARTS = ["Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings"]
 # make_part_targets.py, rule Datasets/Animal_Parts/adaptive_sigma.py RECOMMENDED); "" = sigma_frac *
 # animal extent * Animal_Parts.PART_RADIUS
 _C.DATA.PART_SIGMA_FILE = ""
+# optional zoom on the animal (Animal_Parts, ImageDataset_Parts.crop_to_parts) before the transform: square crop around
+# all annotated keypoints, grown by PART_CROP of the keypoint box side on each side (0 = off: whole image), at least
+# PART_CROP_MIN * the image's shorter side; in train applied with probability PART_CROP_PROB, in eval always.
+# With PART_SIGMA_FILE the adaptive sigmas of a cropped image are recomputed (same rule) on the crop.
+_C.DATA.PART_CROP = 0.0
+_C.DATA.PART_CROP_MIN = 0.0
+_C.DATA.PART_CROP_PROB = 1.0
 # train_w_parts: weights of the part attention vs heatmap losses (loss/custom_loss.py)
 _C.TRAIN.PART_KL_WT = 1.0     # Part_KL_Loss
 _C.TRAIN.PART_FOCAL_WT = 1.0  # Part_Focal_Loss
