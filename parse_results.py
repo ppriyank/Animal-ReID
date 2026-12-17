@@ -20,12 +20,16 @@ Re-run any time new logs appear:
     python parse_results.py --log_dir path/to/Done --csv out.csv --md   # also dump CSV / markdown
     python parse_results.py --log_dir ../../TransReID/ucf_output --eval_only   # TransReID test runs
     python parse_results.py --log_dir ucf_output/Done other/Done  # several dirs, one table
+    python parse_results.py --exclude Dog Pigeons  # leave datasets out of the table and the Avg
+    python parse_results.py --models TransReID 'Dv3*'  # compare selected models only
+    python parse_results.py --no_second            # highlight only the best value per column
 
 Existing works (baselines such as TransReID) are read from --existing_dir (default: ../TransReID/ucf_output).
 As in log_dir, an -EVAL log is preferred; otherwise the training log is used. They are listed above the separator and ranked/coloured together with the new models.
 """
 import argparse
 import csv
+import fnmatch
 import os
 import re
 import sys
@@ -61,6 +65,13 @@ SOTA  =  {}
 SOTA_ROW = None 
 AVG = "Avg"        # extra column group: mean of each metric over the datasets a model has
 PARTIAL = "†"      # marks an Avg computed over fewer than all datasets (not ranked)
+
+def similarity_key(name):
+    """Sort key that puts near-identical model names next to each other: case and
+    separators (-, _, space) are ignored, and numbers compare by value (B2 < B10)."""
+    norm = re.sub(r"[-_\s]+", "", name.lower())
+    return [(0, int(t), "") if t.isdigit() else (1, 0, t) for t in re.findall(r"\d+|\D+", norm)]
+
 
 def split_name(fname):
     stem = os.path.splitext(fname)[0]
@@ -134,13 +145,28 @@ def main():
                     help="write CSV (optional path, default: <log_dir>/../results_table.csv)")
     ap.add_argument("--md", nargs="?", const="", default=None,
                     help="write markdown (optional path, default: <log_dir>/../results_table.md)")
+    ap.add_argument("--exclude", nargs="+", default=[], metavar="DATASET",
+                    help=f"datasets to leave out of the table and the Avg (choices: {', '.join(DATASETS)})")
     ap.add_argument("--no_sota", action="store_true", help="hide the SOTA reference row")
     ap.add_argument("--tag", action="store_true", help="show B/* source tags next to mINP")
     ap.add_argument("--col_width", type=int, default=0,
                     help="minimum width of each metric column in the terminal table "
                          "(default 0 = as narrow as the contents allow)")
+    ap.add_argument("--models", nargs="+", default=None, metavar="NAME",
+                    help="only compare these models, existing works included (row labels as shown; "
+                         "shell-style wildcards allowed, e.g. 'Dv3-Parts*'); colours are ranked among "
+                         "the selected rows only. The SOTA row is controlled by --no_sota")
+    ap.add_argument("--no_second", action="store_true",
+                    help="only highlight the best value per column (no yellow/orange/magenta 2nd best)")
     args = ap.parse_args()
     args.no_tag = not args.tag
+    excluded = set()
+    for name in args.exclude:
+        ds = DATASET_ALIASES.get(name, name)
+        if ds not in DATASETS:
+            ap.error(f"--exclude: unknown dataset {name!r} (choices: {', '.join(DATASETS)})")
+        excluded.add(ds)
+    datasets = [d for d in DATASETS if d not in excluded]
     default_base = os.path.join(os.path.dirname(os.path.abspath(args.log_dir[0])), "results_table")
     csv_path = (args.csv or default_base + ".csv") if args.csv is not None else None
     md_path = (args.md or default_base + ".md") if args.md is not None else None
@@ -166,6 +192,8 @@ def main():
                     ds, model = split_name(fname)
                     if ds is None:
                         skipped.append(os.path.join(sub, fname))
+                        continue
+                    if ds in excluded:
                         continue
                     is_eval = model.endswith(EVAL_SUFFIX)
                     if is_eval:
@@ -203,10 +231,24 @@ def main():
     add_rows(collect(args.existing_dir, eval_only=False), table, refs)
     add_rows(collect(args.log_dir, args.eval_only), table, models)
     models = [m for m in models if m not in refs]  # a name used by an existing work stays a reference row
+    if args.models:
+        def selected(name):
+            return any(fnmatch.fnmatchcase(name, p) for p in args.models)
+        all_names = refs + sorted(models, key=similarity_key)
+        unmatched = [p for p in args.models if not any(fnmatch.fnmatchcase(n, p) for n in all_names)]
+        if unmatched:
+            print("Warning: --models matched nothing for: " + ", ".join(unmatched), file=sys.stderr)
+        refs[:] = [m for m in refs if selected(m)]
+        models = [m for m in models if selected(m)]
+        if not refs and not models:
+            sys.exit("No models left after --models filter. Available: " + ", ".join(all_names))
+        keep = set(refs) | set(models)
+        table = {k: v for k, v in table.items() if k[0] in keep}
+    models.sort(key=similarity_key)  # similar names in adjacent rows (existing works keep their order)
     refs_set = set(refs)
 
     # ---- SOTA reference row (first row; only metrics that are reported) ----
-    sota_ds = [] if args.no_sota else [d for d in DATASETS if d in SOTA]
+    sota_ds = [] if args.no_sota else [d for d in datasets if d in SOTA]
     if sota_ds:
         refs.insert(0, SOTA_ROW)
         refs_set.add(SOTA_ROW)
@@ -224,14 +266,14 @@ def main():
     for model in models:
         avg = {}
         for m in METRICS:
-            vs = [v for v in (val(model, d, m) for d in DATASETS) if v is not None]
+            vs = [v for v in (val(model, d, m) for d in datasets) if v is not None]
             if vs:
                 avg[m] = sum(vs) / len(vs)
-                if len(vs) < len(DATASETS):
+                if len(vs) < len(datasets):
                     partial.add(model)
         if avg:
             table[(model, AVG)] = (avg, "T")
-    COLS = DATASETS + [AVG]
+    COLS = datasets + [AVG]
 
     # ---- CSV (one header row with dataset/metric pairs) ----
     if csv_path:
@@ -243,7 +285,7 @@ def main():
                 for d in COLS:
                     v = [val(model, d, m) for m in METRICS]
                     row += ["" if x is None else (round(x, 2) if d == AVG else x) for x in v]
-                row.append(sum(any(val(model, d, m) is not None for m in METRICS) for d in DATASETS))
+                row.append(sum(any(val(model, d, m) is not None for m in METRICS) for d in datasets))
                 w.writerow(row)
 
     # ---- rank each (dataset, metric) column: 1 = highest, 2 = second highest (ties share a rank) ----
@@ -253,7 +295,7 @@ def main():
             vals = sorted({round(val(mo, d, m), 1) for mo in models
                            if val(mo, d, m) is not None
                            and not (d == AVG and mo in partial)}, reverse=True)
-            for r, v in enumerate(vals[:2], 1):
+            for r, v in enumerate(vals[:1 if args.no_second else 2], 1):
                 rank[(d, m, v)] = r
 
     # ---- best per column among new methods (rows not from existing works) ----
@@ -335,8 +377,9 @@ def main():
             if model == last_ref:
                 out.append(rule("─", "╂"))
         out.append(rule("━", "┻"))  # closing line after all models
-        legend = ("green = best, yellow = 2nd best per column (mINP: red = best, magenta = 2nd); "
-                  "blue = best among new methods"
+        legend = (("green = best per column (mINP: red = best); " if args.no_second else
+                   "green = best, yellow = 2nd best per column (mINP: red = best, magenta = 2nd); ")
+                  + "blue = best among new methods"
                   if color else "ranked per column")
         notes = ["", "B = best val epoch, no test run yet; * = run still in progress; "
                      "no tag = test-mode EVAL"] if args.tag else []
@@ -377,8 +420,9 @@ def main():
                     row.append(txt)
             lines.append("| " + " | ".join(row) + " |")
         return "\n".join([
-            "Green = best, orange = 2nd best per column (mINP: red = best, magenta = 2nd); "
-            "blue = best among new methods.", "",
+            ("Green = best per column (mINP: red = best); " if args.no_second else
+             "Green = best, orange = 2nd best per column (mINP: red = best, magenta = 2nd); ")
+            + "blue = best among new methods.", "",
             *lines,
             *(["", "(B) = best val epoch, no test run yet; (*) = run still in progress; "
                    "no tag = test-mode EVAL"] if args.tag else []),
@@ -403,7 +447,10 @@ if __name__ == "__main__":
 
 
 # cd ~/Animal-ReID/
-# python parse_results.py --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=4
+# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=4 --exclude Dog
+# python parse_results.py  --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=4 --exclude Dog
+
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=4 --exclude Dog --models Dv3-Parts-Sampled-LoRA Dv3-Parts-Sampled-LoRA-MLP+ Dv3-Parts-Sampled-LoRA-Norm+ Dv3-Parts-NoSmo-LoRA Dv3-Parts-NoSmo-LoRA-MLP+ Dv3-Parts-NoSmo-LoRA-Norm+ Dv3-Parts-No_PtScore_Sampled-LoRA Dv3-Parts-No_PtScore_Sampled-LoRA-MLP+ Dv3-Parts-No_PtScore_Sampled-LoRA-Norm+ Dv3-Parts-No_PtScore-LoRA Dv3-Parts-No_PtScore-LoRA-MLP+ Dv3-Parts-No_PtScore-LoRA-Norm+
 
 
 # python Script/parse_results.py --log_dir=ucf_output/Done/ --col_width=6

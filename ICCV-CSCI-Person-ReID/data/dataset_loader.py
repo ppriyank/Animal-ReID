@@ -664,9 +664,13 @@ class ImageDataset_Parts(ImageDataset):
         side = max(float((hi - lo).max()) * (1 + 2 * self.part_crop), self.part_crop_min * min(W, H), 2.0 * self.patch)
         cw, ch = min(side, W), min(side, H)
         cx, cy = (lo + hi) / 2
-        x0 = int(round(min(max(cx - cw / 2, 0), W - cw)))
-        y0 = int(round(min(max(cy - ch / 2, 0), H - ch)))
-        x1, y1 = min(x0 + int(round(cw)), W), min(y0 + int(round(ch)), H)
+        x0f, y0f = min(max(cx - cw / 2, 0), W - cw), min(max(cy - ch / 2, 0), H - ch)
+        # rounded outwards: the crop holds the whole keypoint box (every animal) clipped to the image, not just
+        # its rounded centre / side (round() could cut a point on the box edge by up to 0.5 px)
+        x0 = max(int(math.floor(min(x0f, max(lo[0], 0)))), 0)
+        y0 = max(int(math.floor(min(y0f, max(lo[1], 0)))), 0)
+        x1 = min(int(math.ceil(max(x0f + cw, min(hi[0], W)))), W)
+        y1 = min(int(math.ceil(max(y0f + ch, min(hi[1], H)))), H)
         off = np.array([x0, y0], np.float32)
         parts = {name: [(kind, a, np.asarray(v, np.float32).reshape(-1, 2) - off) for kind, a, v in items]
                  for name, items in _parts.items()}

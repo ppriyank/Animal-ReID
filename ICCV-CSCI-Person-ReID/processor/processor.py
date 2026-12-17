@@ -339,8 +339,6 @@ def do_train(cfg,
         for k1, k2 in zip(best_rank1_dict, best_map_dict): st += f" {k1} : {best_rank1_dict[k1]:.1%} & {k2} : {best_map_dict[k2]:.1%} \n"
         logger.info(f"==> {st}")
 
-    if dist.get_rank() == 0:
-        torch.save(model.state_dict(), os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_last.pth'))
   
 
 def do_train_w_teachers(cfg,
@@ -425,8 +423,6 @@ def do_train_w_teachers(cfg,
         for k1, k2 in zip(best_rank1_dict, best_map_dict): st += f" {k1} : {best_rank1_dict[k1]:.1%} & {k2} : {best_map_dict[k2]:.1%} \n"
         logger.info(f"==> {st}")
                 
-    if dist.get_rank() == 0:
-        torch.save(model.state_dict(), os.path.join(cfg.OUTPUT_DIR, cfg.MODEL.NAME + '_last.pth'))
   
 
 

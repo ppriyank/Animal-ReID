@@ -1,12 +1,12 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_105
+#SBATCH --job-name=M_128
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 #SBATCH -C gmem32 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
-#SBATCH -p gpu --qos=day
+#####SBATCH -p gpu --qos=day
 
 #####SBATCH -c8
 ####SBATCH -C gmemT48 --gres=gpu:turing:2
@@ -132,7 +132,6 @@ CROP="DATA.PART_CROP 0.5 DATA.PART_CROP_MIN 0.0 DATA.PART_CROP_PROB 0.8"
 
 
 
-
 ###################### EVAL 
 EVAL() {
     local NAME=$1
@@ -184,7 +183,7 @@ REID_VIZ() {
 
 
 
-### ReID Specific Parts Based LoRA 
+### ReID Specific Parts Based LoRA
 TRAIN_PARTS_LORA() {
     local NAME=$1
     local VAR=$2
@@ -207,7 +206,7 @@ TRAIN_PARTS_LORA() {
         CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
             train.py --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
             MODEL.NAME $MODEL MODEL.LORA True TEST.WEIGHT $BASE_WT $LORA_ARGS $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
-            OUTPUT_DIR $NAME_LOCAL SOLVER.SEED $SEED >> ucf_output/$NAME_LOCAL-$SEED.txt    
+            OUTPUT_DIR $NAME_LOCAL SOLVER.SEED $SEED >> ucf_output/$NAME_LOCAL.txt    
 
         echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME_LOCAL.txt
         WT=Dump/$NAME_LOCAL/"$MODEL"_best.pth
@@ -230,77 +229,78 @@ TRAIN_LORA() {
 }
 
 
-    
-# ######### vanilla
-# NAME=Dv3-Parts 
-# TRAIN $NAME "" 
-# EVAL $NAME 
-# TRAIN_LORA $NAME "" 
-
-# ######### vanilla + Crop + Sgima
-NAME=Dv3-Parts-AdaSigma-Crop 
-TRAIN $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
-EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
 
 
-######### vanilla
-NAME=Dv3-Parts-Sampled 
-# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id " 
-# EVAL $NAME
-# TRAIN_LORA $NAME "" 
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
-# TRAIN_LORA $NAME "MODEL.LORA_TRAIN_NORMS True" "Norm+"
-
-######### No Smoothing
-NAME=Dv3-Parts-NoSmo 
-# TRAIN $NAME "TRAIN.PART_KL_SMOOTH 0.0 "
-# EVAL $NAME 
-# TRAIN_LORA $NAME "" 
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
-# TRAIN_LORA $NAME "MODEL.LORA_TRAIN_NORMS True" "Norm+"
-
-
-######## no parts score     
-NAME=Dv3-Parts-No_PtScore
-# TRAIN $NAME "TRAIN.PART_SCORE_WT 0.0"
-# EVAL $NAME
-# TRAIN_LORA $NAME "" 
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
-# TRAIN_LORA $NAME "MODEL.LORA_TRAIN_NORMS True" "Norm+"
-
-######### no parts score + Sampling     
-NAME=Dv3-Parts-No_PtScore_Sampled
-# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 "
-# EVAL $NAME
-# TRAIN_LORA $NAME "" 
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
-# TRAIN_LORA $NAME "MODEL.LORA_TRAIN_NORMS True" "Norm+"
-
-# ######### No CE - No smooth - very small Diversity loss
-# NAME=Dv3-Parts-No-CE_Smo_Div
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 TRAIN.PART_DIV_WT 0.1 "
-# EVAL $NAME 
-# TRAIN_LORA $NAME "" 
-
-# ######### No CE 
-# NAME=Dv3-Parts-NoCE 
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 " 
-# EVAL $NAME 
-# TRAIN_LORA $NAME "" 
-
-
-
-
-
-# ######### no parts score + Sampling     
-# NAME=Dv3-Parts-No_PtScore_Smooth_CE_Sampled
-# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
+# ######### BASELINE  
+# MODEL=dinov3_l_cloth
+# TRAIN_step_FN=None
+# NAME=Dv3-No-CE_Pre
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0"
 # EVAL $NAME
 
-# ######### No CE - No smooth 
-# NAME=Dv3-Parts-No-CE_Smo
+
+
+
+######### No CE - No smooth 
+NAME=Dv3-Pts-No-CE_Smo
 # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 "
 # EVAL $NAME 
+REID_VIZ $NAME 
+TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
+
+NAME=Dv3-Pts-No-CE_Smo-Crop
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 $CROP"
+# EVAL $NAME "$CROP"
+REID_VIZ $NAME 
+TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
+NAME=Dv3-Pts-No-CE_Smo-Sigma
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA"
+# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
+REID_VIZ $NAME 
+TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
+NAME=Dv3-Pts-No-CE_Smo-Sigma-Crop
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA $CROP"
+# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
+REID_VIZ $NAME 
+TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
+
+
+
+# # ######### no parts score + Sampling     
+NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
+# EVAL $NAME
+REID_VIZ $NAME 
+TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
+NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 $CROP"
+# EVAL $NAME "$CROP"
+REID_VIZ $NAME 
+TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
+NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA"
+# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
+REID_VIZ $NAME 
+TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
+NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA $CROP"
+# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
+REID_VIZ $NAME 
+TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
 
 
 
@@ -308,6 +308,17 @@ NAME=Dv3-Parts-No_PtScore_Sampled
 
 
 
+
+
+
+
+
+# Best parts ablation
+# Sigma 
+# only Cropping 
+# MLP + Norm 
+
+# Vanilla  vs. MLP vs. Norm vs. MLP + Norm 
 
 # Design transofrmer removing class / register token draining completely ... loss funciton in model design 
 # Design transofrmer one spatial patch can belong to only one parts class token 
@@ -321,25 +332,10 @@ NAME=Dv3-Parts-No_PtScore_Sampled
 
 
 
-# MODEL=dinov3_l_cloth
-# NAME="$DATASET"_Dv3-LoRA_Image
-# CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-#     train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-#     MODEL.NAME $MODEL MODEL.LORA True \
-#     OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
-
-# echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
-# ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
-# WT=Dump/$NAME/"$MODEL"_best.pth
-# CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-#     train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-#     MODEL.NAME $MODEL MODEL.LORA True DATA.TEST_BATCH 10 \
-#     TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
-
-
-# srun --pty bash 
+# srun --pty --exclude=c1-0,c1-1 bash 
 rsync -a ~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/* ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
 rsync -r ~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/ ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/
+# rsync -r ucf0:~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/ ~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/
 
 
 
