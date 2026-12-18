@@ -28,6 +28,7 @@ __factory = {
     'Shark-Whale': Shark_Whale,
     'Pigeons': Pigeons,
     'Dog': Petface_Dog,
+    'ELPephants': ELPephants, 
 
     'Animal_Parts':  Animal_Parts, 
 }

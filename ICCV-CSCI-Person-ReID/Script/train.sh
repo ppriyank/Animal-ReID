@@ -1,10 +1,10 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_128
+#SBATCH --job-name=M_136
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
-#SBATCH -C gmem32 --gres=gpu:2 --mem-per-cpu=6G 
+#SBATCH -C gmem24 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
 #####SBATCH -p gpu --qos=day
 
@@ -139,7 +139,7 @@ EVAL() {
 
     ### Eval 
     WT=Dump/$NAME-$SEED/"$MODEL"_best.pth   # training saves to Dump/<OUTPUT_DIR>     
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+    CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
         train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
         AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN \
         MODEL.NAME $MODEL $VAR \
@@ -155,7 +155,7 @@ TRAIN() {
     echo "Global batch $((BATCH*NUM_GPU)) ($BATCH x $NUM_GPU GPUs) -> BASE_LR $LR, warmup $WARMUP epochs" | tee -a ucf_output/$NAME-$SEED.txt
 
     ### Train (saves to Dump/$NAME-$SEED/"$MODEL"_best.pth)
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+    CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
         train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
         AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN \
         MODEL.NAME $MODEL $SOLVER_ARGS SOLVER.BASE_LR $LR $VAR \
@@ -173,7 +173,7 @@ REID_VIZ() {
         echo "$DATASET"
 
         WT=Dump/$NAME-$SEED/"$MODEL"_best.pth   # training saves to Dump/<OUTPUT_DIR>     
-        CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+        CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
             train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
             AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN TRAIN_DUMP True \
             MODEL.NAME $MODEL $VAR \
@@ -203,14 +203,14 @@ TRAIN_PARTS_LORA() {
         NAME_LOCAL="$NAME"-LoRA-$ADD_NAME-$DATASET-$SEED
 
         BASE_WT=Dump/$NAME-$SEED/"$MODEL"_best.pth   
-        CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+        CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
             train.py --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
             MODEL.NAME $MODEL MODEL.LORA True TEST.WEIGHT $BASE_WT $LORA_ARGS $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
             OUTPUT_DIR $NAME_LOCAL SOLVER.SEED $SEED >> ucf_output/$NAME_LOCAL.txt    
 
         echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME_LOCAL.txt
         WT=Dump/$NAME_LOCAL/"$MODEL"_best.pth
-        CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+        CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
             train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
             MODEL.NAME $MODEL MODEL.LORA True $LORA_ARGS $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
             TEST.WEIGHT $WT OUTPUT_DIR $NAME_LOCAL/eval SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME_LOCAL.txt   
@@ -241,59 +241,58 @@ TRAIN_LORA() {
 
 
 
-######### No CE - No smooth 
-NAME=Dv3-Pts-No-CE_Smo
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 "
-# EVAL $NAME 
-REID_VIZ $NAME 
-TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+# ######### No CE - No smooth 
+# NAME=Dv3-Pts-No-CE_Smo
+# # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 "
+# # EVAL $NAME 
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+# NAME=Dv3-Pts-No-CE_Smo-Crop
+# # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 $CROP"
+# # EVAL $NAME "$CROP"
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
+# NAME=Dv3-Pts-No-CE_Smo-Sigma
+# # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA"
+# # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
+# NAME=Dv3-Pts-No-CE_Smo-Sigma-Crop
+# # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA $CROP"
+# # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
 
 
 
-NAME=Dv3-Pts-No-CE_Smo-Crop
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 $CROP"
-# EVAL $NAME "$CROP"
-REID_VIZ $NAME 
-TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-
-
-NAME=Dv3-Pts-No-CE_Smo-Sigma
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA"
-# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
-REID_VIZ $NAME 
-TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-
-
-NAME=Dv3-Pts-No-CE_Smo-Sigma-Crop
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA $CROP"
-# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
-REID_VIZ $NAME 
-TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
 
 
 
+# ######### no parts score + Sampling     
+# NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp
+# # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
+# # EVAL $NAME
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
 
 
-# # ######### no parts score + Sampling     
-NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp
-# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
-# EVAL $NAME
-REID_VIZ $NAME 
-TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+# NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop
+# # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 $CROP"
+# # EVAL $NAME "$CROP"
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
 
 
-NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop
-# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 $CROP"
-# EVAL $NAME "$CROP"
-REID_VIZ $NAME 
-TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-
-
-NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma
-# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA"
-# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
-REID_VIZ $NAME 
-TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+# NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma
+# # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA"
+# # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
 
 
 NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop
@@ -335,7 +334,9 @@ TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
 # srun --pty --exclude=c1-0,c1-1 bash 
 rsync -a ~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/* ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
 rsync -r ~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/ ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/
+# rsync -a ucf0:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/* ~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
 # rsync -r ucf0:~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/ ~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/
+
 
 
 

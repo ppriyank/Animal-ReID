@@ -43,9 +43,12 @@ Identity used per dataset:
   Pigeons          pigeon id from Pigeons/annotations.csv (one image per box crop, 58 ids over 3 videos)
   SealID_full      seal class_id (full images only; the patches are not used)
   whaleshark.coco  annotation "name"
+  ELPephants       elephant id from the official train.txt + val.txt (pooled: that split is closed-set, every
+                   val elephant is also in train, so it is not used). Zero padding is dropped (00183 -> 183,
+                   001566 -> 1566): the padded ids are the same elephants, with byte-identical photos
 
-Byte-identical files (DEDUP_DATASETS): PetFace has the same photo re-posted under new dog ids, and
-CUB holds a copy under a second name. Records whose image files have the same md5 are kept on one
+Byte-identical files (DEDUP_DATASETS): PetFace has the same photo re-posted under new dog ids, CUB
+and ELPephants hold copies under a second name. Records whose image files have the same md5 are kept on one
 side, like the animals of one image, so no photo lands in two splits. The other keypoint datasets
 merge or drop such copies instead (MERGE_BY_PHOTO).
 """
@@ -395,6 +398,21 @@ def whaleshark(d):
     return out
 
 
+def elpephants(d):
+    """African forest elephants (Dzanga Bai). The official lists hold "<id>\t<file>" for every image;
+    train.txt and val.txt are pooled. int() drops zero padding: 00183 / 183 and 001566 / 1566 are one
+    elephant each (same name in the file, byte-identical photos)."""
+    out = []
+    for fname in ("train.txt", "val.txt"):
+        with open(os.path.join(d, fname), encoding="utf-8") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                eid, img = line.rstrip("\r\n").split("\t")
+                out.append(rec(f"images/{img}", str(int(eid)), "african_forest_elephant"))
+    return out
+
+
 def content_keys(d, records):
     """Image path -> md5 of the file's bytes, each file hashed once (in threads: PetFace has 275k).
     A missing file keys on its own path, so it is linked to nothing."""
@@ -532,11 +550,12 @@ def split_two(records, frac, seed, by_image, name, key=None):
 
 
 # datasets whose train split is further divided 9:1 into train / val (val.csv), same split rule as test
-VAL_DATASETS = {"Petface_dog", "iPanda-50", "Amur Tigers", "SealID_full", "GZCD", "whaleshark.coco", "Pigeons"}   
+VAL_DATASETS = {"Petface_dog", "iPanda-50", "Amur Tigers", "SealID_full", "GZCD", "whaleshark.coco", "Pigeons",
+                "ELPephants"}   
 VAL_TRAIN_FRAC = 0.9
 
 # datasets with byte-identical files under different names: those files are linked (see content_keys)
-DEDUP_DATASETS = {"CUB-200-2011", "Petface_dog"}
+DEDUP_DATASETS = {"CUB-200-2011", "Petface_dog", "ELPephants"}
 
 # keypoint datasets: split by image, one row per photo (see the module docstring)
 KEYPOINT_DATASETS = {"Animal_Pose", "AnimalWeb", "CUB-200-2011", "DogFLW"}
@@ -559,6 +578,7 @@ DATASETS = [
     ("Petface_dog", "Petface", petface_dog, False),
     ("SealID_full", "SealID", sealid_full, False),
     ("whaleshark.coco", "whaleshark.coco", whaleshark, False),
+    ("ELPephants", "ELPephants", elpephants, False),
 ]
 
 def summary_row(name, parts, missing):
@@ -747,6 +767,7 @@ if __name__ == "__main__":
 # cd ~/Animal_ReID/
 # python Datasets/split.py --out Datasets/ 
 # python Datasets/split.py --out Datasets/ --only CUB-200-2011 DogFLW   # just these two
+# python Datasets/split.py --out Datasets/ --only ELPephants
 # python Datasets/split.py --out Datasets/ --only Animal_Pose AnimalWeb CUB-200-2011 DogFLW   # keypoint datasets -> Datasets/Animal_Parts/<dataset>/
 
 

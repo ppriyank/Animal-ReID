@@ -678,6 +678,8 @@ REID_DATASETS: List[Tuple[str, str, Callable[[str, Set[str]], Set[str]], int, in
     ("GZCD", "GZCD", _gzcd_expected, 5937, 630),
     ("Pigeons", "Pigeons", _under_prefixes("images/"), 12671, 58),
     ("Petface_dog", "Petface", _under_prefixes("images/dog/"), 275068, 71613),
+    # 276 ids in the official lists, less the zero-padded 00183 / 001566 that split.py merges into 183 / 1566
+    ("ELPephants", "ELPephants", _under_prefixes("images/"), 2078, 274),
 ]
 LANDMARK_SPECS: Dict[str, LandmarkDatasetSpec] = {
     "AnimalWeb": LandmarkDatasetSpec(
@@ -1207,6 +1209,7 @@ if __name__ == "__main__":
 # python Datasets/verify.py --datasets "whaleshark.coco" --verify-decode --sample-n 10 --strict-geometry
 # python Datasets/verify.py --datasets "Pigeons" --verify-decode --sample-n 10 --strict-geometry
 # python Datasets/verify.py --datasets "Petface_dog" --verify-decode --sample-n 10 --strict-geometry
+# python Datasets/verify.py --datasets "ELPephants" --verify-decode --sample-n 10 --strict-geometry
 
 # python Datasets/verify.py --datasets "SealID_full" --verify-decode --sample-n 10 --strict-geometry
 # python Datasets/verify.py --datasets "SealID_full" --verify-decode --sample-n 10 --strict-geometry --skip-hash
