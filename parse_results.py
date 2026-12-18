@@ -34,9 +34,9 @@ import os
 import re
 import sys
 
-DATASETS = ["iPanda-50", "Amur-Tigers", "GZCD", "SealID_full", "Shark-Whale", "Pigeons", "Dog"]
+DATASETS = ["iPanda-50", "Amur-Tigers", "GZCD", "SealID_full", "Shark-Whale", "Pigeons", "Dog", "ELPephants"]
 # filename prefixes that map onto a canonical dataset name
-DATASET_ALIASES = {"SealID": "SealID_full"}
+DATASET_ALIASES = {"SealID": "SealID_full", "Elephant": "ELPephants"}
 METRICS = ["top1", "top5", "mAP", "mINP"]
 METRICS = ["top1", "mAP", "mINP"]
 
@@ -51,7 +51,7 @@ EVAL_SUFFIX = "-EVAL"  # <DATASET>_<MODEL>-EVAL.txt = test-mode run of <MODEL>
 # SOTA_METRICS = ["mAP", "top1", "mINP"]
 # SOTA = {
 #     "iPanda-50": [44.5, 93.1, 12.5],
-#     "Elephant": [30.4, 58.0, 9.3],
+#     "ELPephants": [30.4, 58.0, 9.3],
 #     "SealID_full": [51.5, 87.4, 14.4],
 #     "GZCD": [16.8, 27.4, 7.7],
 #     "Shark-Whale": [24.3, 68.4, 5.6],
@@ -447,7 +447,7 @@ if __name__ == "__main__":
 
 
 # cd ~/Animal-ReID/
-# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=4 --exclude Dog
+# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants
 # python parse_results.py  --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=4 --exclude Dog
 
 # python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=4 --exclude Dog --models Dv3-Parts-Sampled-LoRA Dv3-Parts-Sampled-LoRA-MLP+ Dv3-Parts-Sampled-LoRA-Norm+ Dv3-Parts-NoSmo-LoRA Dv3-Parts-NoSmo-LoRA-MLP+ Dv3-Parts-NoSmo-LoRA-Norm+ Dv3-Parts-No_PtScore_Sampled-LoRA Dv3-Parts-No_PtScore_Sampled-LoRA-MLP+ Dv3-Parts-No_PtScore_Sampled-LoRA-Norm+ Dv3-Parts-No_PtScore-LoRA Dv3-Parts-No_PtScore-LoRA-MLP+ Dv3-Parts-No_PtScore-LoRA-Norm+

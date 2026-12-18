@@ -1,18 +1,18 @@
 #!/bin/bash
 
-#SBATCH --job-name=R_1
+#SBATCH --job-name=R_2
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem48
+#SBATCH -C gmem24
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
 #SBATCH --exclude=c4-3
+#SBATCH -p gpu --qos=day
 
 ####SBATCH -C gmemT48 --gres=gpu:turing:2
-####SBATCH -p gpu --qos=day
 ###SBATCH -p gpu --qos=short
 ##################SBATCH -p gpu -c12 --qos=preempt 
 ################SBATCH -p gpu -c8 --qos=preempt --exclude=c1-2
@@ -85,16 +85,22 @@ CFG_LR=$(awk '/^SOLVER:/{s=1} s && /BASE_LR:/{print $2; exit}' $CONFIG)
 CFG_BS=$(awk '/^SOLVER:/{s=1} s && /IMS_PER_BATCH:/{print $2; exit}' $CONFIG)
 LR=$(awk "BEGIN{print $CFG_LR * $BATCH / $CFG_BS}")
 echo "CONFIG=$CONFIG (LR $CFG_LR @ $CFG_BS) -> BATCH=$BATCH LR=$LR"
+
 DATASET="iPanda-50"
-DATASET="Dog"
-LOG=10000
 
 
-items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
+items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
 LOG=50
 
 # items=("Dog")
 # LOG=10000
+
+
+items=("ELPephants")
+DS_LR=$LR
+DS_LR=$(awk "BEGIN{print $LR / 4}")
+LR=$DS_LR
+LOG=50
 
 
 NAME_TAG='RotTrans-ViT'

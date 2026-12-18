@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=T_4
+#SBATCH --job-name=T_6
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem32
+#SBATCH -C gmem48
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
@@ -77,8 +77,29 @@ export PYTHONUTF8=1
 #################### Animals ####################
 
 ROOT=/home/c3-0/datasets/Animals_ReID/
-VIT=/home/ppriyank/Animal-ReID/jx_vit_base_p16_384-83fb41ba.pth
+
+
+
+########### deit 
+BACKBONE=deit   # deit 
+# DeiT-B distilled. NOTE: filename must contain 'distilled' -> load_param drops the dist token from pos_embed
+VIT=/home/ppriyank/Animal-ReID/deit_base_distilled_patch16_224-df68dfff.pth
+VIT_URL=https://dl.fbaipublicfiles.com/deit/deit_base_distilled_patch16_224-df68dfff.pth
 CONFIG=configs/VehicleID/deit_transreid.yml
+NAME_TAG='Tran-DeiT'
+# wget -q -O $VIT $VIT_URL || { echo "Failed to download $VIT_URL"; rm -f $VIT; exit 1; }
+
+
+# ########### vit 
+# BACKBONE=vit
+# VIT=/home/ppriyank/Animal-ReID/jx_vit_base_p16_384-83fb41ba.pth
+# VIT_URL=https://github.com/rwightman/pytorch-image-models/releases/download/v0.1-vitjx/jx_vit_base_p16_384-83fb41ba.pth
+# CONFIG=configs/VehicleID/vit_transreid.yml
+# NAME_TAG='Tran-ViT'
+# # wget -q -O $VIT $VIT_URL || { echo "Failed to download $VIT_URL"; rm -f $VIT; exit 1; }
+
+
+
 # 8 imgs/GPU (NUM_INSTANCE=4 -> 2 ids/GPU; triplet loss needs >=2 ids per GPU batch)
 BATCH=$((8 * NUM_GPU))
 # config BASE_LR / SOLVER.IMS_PER_BATCH are read from $CONFIG; linear-scale LR to BATCH
@@ -90,11 +111,11 @@ echo "CONFIG=$CONFIG (LR $CFG_LR @ $CFG_BS) -> BATCH=$BATCH LR=$LR"
 items=("Dog")
 LOG=10000
 
-# items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
-# LOG=50
 
+items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
+# items=("ELPephants")
+LOG=50
 
-NAME_TAG='Tran-ViT'
 # ########## Train 
 for DATASET in "${items[@]}"; do
     echo "$DATASET"

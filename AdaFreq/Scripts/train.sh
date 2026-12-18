@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=A_6
+#SBATCH --job-name=A_8
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem32
+#SBATCH -C gmem24
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
@@ -89,7 +89,8 @@ DATASET="Dog"
 LOG=10000
 
 
-items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
+items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
+items=("ELPephants")
 items=("Shark-Whale")
 LOG=50
 

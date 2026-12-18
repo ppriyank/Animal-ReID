@@ -30,6 +30,7 @@ __factory = {
     'Shark-Whale': Shark_Whale,
     'Pigeons': Pigeons,
     'Dog': Petface_Dog, 
+    'ELPephants': ELPephants,
 }
 
 def train_collate_fn(batch):

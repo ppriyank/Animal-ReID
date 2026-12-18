@@ -27,7 +27,9 @@ __factory = {
     'SealID_full': SealID_full, 
     'Shark-Whale': Shark_Whale,
     'Pigeons': Pigeons,
-    'Dog': Petface_Dog, 
+    'Dog': Petface_Dog,
+    
+    'ELPephants': ELPephants,
 }
 
 def train_collate_fn(batch):

@@ -149,6 +149,12 @@ class Petface_Dog(BASE):
         self.dataset = 'Petface_dog'
         super().__init__(img_folder='Petface', test_mode=test_mode)
                      
+class ELPephants(BASE):
+    def __init__(self, root='data', test_mode=None,  **kwargs):
+        self.root = root
+        self.dataset = 'ELPephants'
+        super().__init__(img_folder=self.dataset, test_mode=test_mode)
+                     
         
             
         

@@ -32,10 +32,15 @@ def default_img_loader(cfg, data, ):
     text = None
     if cfg.MODEL.ADD_META:
         samples, targets, camids, _,clothes, meta = data
-        meta = [m.float() for m in meta]
-        meta = torch.stack(meta, dim=0)
-        meta = meta.cuda(non_blocking=True)
-        if cfg.MODEL.MASK_META:
+        if isinstance(meta, dict):
+            # Animal_Parts batch (ImageDataset_Parts: heatmaps / part masks) trained with train_step, e.g. the
+            # no-parts baseline dinov3_l_cloth: the part targets are not used
+            meta = None
+        else:
+            meta = [m.float() for m in meta]
+            meta = torch.stack(meta, dim=0)
+            meta = meta.cuda(non_blocking=True)
+        if meta is not None and cfg.MODEL.MASK_META:
             meta[:, 5:21] = 0
             meta[:, 35:57] = 0
             meta[:, 84] = 0
@@ -102,7 +107,10 @@ def evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, 
         rank1, mAP = vid_test(cfg, model, val_loader[0], val_loader[1], dataset, device, dump_w_index=eval_mode, dump=do_dump)
     elif cfg.ANIMAL_MODE:
         # no_eval: part attention pngs only (ReID datasets have no part labels, Animal_Parts skips the metrics)
-        if 'Animal_Parts' in cfg.DATA.DATASET or no_eval:
+        # a model without part tokens (no-parts baseline, e.g. dinov3_l_cloth) has no part attention: on Animal_Parts
+        # it gets ReID retrieval instead (leave-one-out on the test split, pid = species / breed; singletons skipped)
+        has_parts = hasattr(model.module if hasattr(model, 'module') else model, 'num_parts')
+        if ('Animal_Parts' in cfg.DATA.DATASET or no_eval) and has_parts:
             rank1, mAP = test_key_points_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump, no_eval=no_eval)
         else:
             rank1, mAP, mINP = test_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)

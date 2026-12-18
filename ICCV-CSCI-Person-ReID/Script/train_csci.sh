@@ -1,6 +1,6 @@
 #!/bin/bash
 
-#SBATCH --job-name=C_11
+#SBATCH --job-name=C_12
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
@@ -86,29 +86,29 @@ LOG=50
 # LOG=10000
 
 
-MODEL=eva02_img_extra_token
-NAME_TAG=CSCI
-COLOR=44
+# MODEL=eva02_img_extra_token
+# NAME_TAG=CSCI
+# COLOR=44
 
-# ########## Train Vanilla Dinov3
-for DATASET in "${items[@]}"; do
-    echo "$DATASET"
-    NAME="$DATASET"_"$NAME_TAG"-"$COLOR"
+# # ########## Train Vanilla Dinov3
+# for DATASET in "${items[@]}"; do
+#     echo "$DATASET"
+#     NAME="$DATASET"_"$NAME_TAG"-"$COLOR"
 
-    # #### COLOR (VARRY SEEDS)
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET MODEL.NAME $MODEL MODEL.DIST_TRAIN True ANIMAL_MODE True \
-        TRAIN.COLOR_ADV True DATA.DATASET_FIX 'color_adv' TRAIN.COLOR_PROFILE $COLOR SOLVER.SEED $SEED \
-        OUTPUT_DIR $NAME SOLVER.LOG_PERIOD $LOG >> ucf_output/$NAME-$SEED.txt
+#     # #### COLOR (VARRY SEEDS)
+#     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+#         train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET MODEL.NAME $MODEL MODEL.DIST_TRAIN True ANIMAL_MODE True \
+#         TRAIN.COLOR_ADV True DATA.DATASET_FIX 'color_adv' TRAIN.COLOR_PROFILE $COLOR SOLVER.SEED $SEED \
+#         OUTPUT_DIR $NAME SOLVER.LOG_PERIOD $LOG >> ucf_output/$NAME-$SEED.txt
 
-    echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
-    ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
-    WT=Dump/$NAME/"$MODEL"_best.pth
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --eval --resume --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-        MODEL.NAME $MODEL DATA.TEST_BATCH 10 TRAIN.COLOR_PROFILE $COLOR \
-        TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
-done
+#     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
+#     ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
+#     WT=Dump/$NAME/"$MODEL"_best.pth
+#     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+#         train.py --eval --resume --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+#         MODEL.NAME $MODEL DATA.TEST_BATCH 10 TRAIN.COLOR_PROFILE $COLOR \
+#         TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
+# done
 
 
 
@@ -117,8 +117,8 @@ done
 MODEL=dinov3_l_cloth
 NAME_TAG=Dv3_Image
 
-MODEL=dinov2_l_cloth
-NAME_TAG=Dv2_Image
+# MODEL=dinov2_l_cloth
+# NAME_TAG=Dv2_Image
 
 
 # ########## Train Vanilla Dinov3
@@ -141,23 +141,23 @@ for DATASET in "${items[@]}"; do
 done
 
 
-# ########## Train EVA-L
-for DATASET in "${items[@]}"; do
-    echo "$DATASET"
-    NAME="$DATASET"_EVA-L
+# # ########## Train EVA-L
+# for DATASET in "${items[@]}"; do
+#     echo "$DATASET"
+#     NAME="$DATASET"_EVA-L
     
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-        OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
+#     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+#         train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+#         OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
 
-    echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
-    ########## EVAL 
-    WT=Dump/$NAME/eva02_l_cloth_best.pth
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-        DATA.TEST_BATCH 10 \
-        TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
-done
+#     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
+#     ########## EVAL 
+#     WT=Dump/$NAME/eva02_l_cloth_best.pth
+#     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+#         train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+#         DATA.TEST_BATCH 10 \
+#         TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
+# done
 
 
 
