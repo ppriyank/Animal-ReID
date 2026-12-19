@@ -23,6 +23,7 @@ Re-run any time new logs appear:
     python parse_results.py --exclude Dog Pigeons  # leave datasets out of the table and the Avg
     python parse_results.py --models TransReID 'Dv3*'  # compare selected models only
     python parse_results.py --no_second            # highlight only the best value per column
+    python parse_results.py --epochs 120           # warn about runs that stopped before epoch 120 (0 = off)
 
 Existing works (baselines such as TransReID) are read from --existing_dir (default: ../TransReID/ucf_output).
 As in log_dir, an -EVAL log is preferred; otherwise the training log is used. They are listed above the separator and ranked/coloured together with the new models.
@@ -45,6 +46,9 @@ RE_MAP = re.compile(r"mAP:\s*([\d.]+)%")
 RE_MINP = re.compile(r"mINP:\s*([\d.]+)%")
 RE_BEST = re.compile(r"Best Rank-1\s*([\d.]+)%,\s*Best Map\s*([\d.]+)%")
 RE_EVAL = re.compile(r"==> EVAL: Rank-1")
+RE_EPOCH = re.compile(r"Epoch(?:\[|:\s*)(\d+)")  # "Epoch[12] Iteration..." / "Validation Results - Epoch: 12"
+# required epochs per model (shell-style pattern on the row label); others use --epochs
+EPOCH_EXCEPTIONS = {"TransReID*": 120, "RotTrans*": 120, "AdaFreq*": 150}
 EVAL_SUFFIX = "-EVAL"  # <DATASET>_<MODEL>-EVAL.txt = test-mode run of <MODEL>
 
 # Published SOTA per dataset, values in SOTA_METRICS order. Shown as the first row, not ranked.
@@ -91,10 +95,20 @@ def split_name(fname):
 
 
 def parse_log(path, test_mode=False):
+    """Return (result, tag, max_epoch); max_epoch = highest training epoch in the log (None if none)."""
+    res, tag, max_epoch = _parse_log(path, test_mode)
+    return res, tag, max_epoch
+
+
+def _parse_log(path, test_mode=False):
     blocks, cur = [], None
     eval_block, best = None, None
+    max_epoch = None
     with open(path, errors="ignore") as f:
         for line in f:
+            m = RE_EPOCH.search(line)
+            if m:
+                max_epoch = max(max_epoch or 0, int(m.group(1)))
             m = RE_TOP.search(line)
             if m:
                 cur = {"top1": float(m.group(1)), "top5": float(m.group(2))}
@@ -117,16 +131,16 @@ def parse_log(path, test_mode=False):
                 best = (float(m.group(1)), float(m.group(2)))
 
     if eval_block:
-        return eval_block, "T"
+        return eval_block, "T", max_epoch
     if test_mode:  # an -EVAL log only evaluates once, on the test set
-        return (blocks[-1], "T") if blocks else (None, None)
+        return ((blocks[-1], "T") if blocks else (None, None)) + (max_epoch,)
     if best:
         for b in reversed(blocks):
             if b["top1"] == best[0] and b["mAP"] == best[1]:
-                return b, "B"
+                return b, "B", max_epoch
     if blocks:
-        return blocks[-1], "*"
-    return None, None
+        return blocks[-1], "*", max_epoch
+    return None, None, max_epoch
 
 
 def main():
@@ -158,6 +172,13 @@ def main():
                          "the selected rows only. The SOTA row is controlled by --no_sota")
     ap.add_argument("--no_second", action="store_true",
                     help="only highlight the best value per column (no yellow/orange/magenta 2nd best)")
+    ap.add_argument("--epochs", type=int, default=60,
+                    help="warn about training logs that reached fewer epochs than this "
+                         "(default 60; 0 disables the check; for an -EVAL log its training log is checked). "
+                         "Models in EPOCH_EXCEPTIONS need more (TransReID*, RotTrans*: 120; AdaFreq*: 150)")
+    ap.add_argument("--keep_incomplete", action="store_true",
+                    help="still report results of runs that did not reach their required epochs "
+                         "(by default they are left out of the table, CSV and markdown)")
     args = ap.parse_args()
     args.no_tag = not args.tag
     excluded = set()
@@ -173,9 +194,10 @@ def main():
 
     # ---- collect logs recursively, grouped by subfolder ----
     skipped = []
+    short_runs = []  # (row label, dataset, epochs reached or None, path)
 
     def collect(log_dirs, eval_only):
-        """Return [(subfolder, model, dataset, path, is_eval)] for all logs under log_dirs."""
+        """Return [(subfolder, model, dataset, path, is_eval, train_path)] for all logs under log_dirs."""
         entries = []
         for log_dir in map(os.path.abspath, log_dirs):
             if not os.path.isdir(log_dir):
@@ -200,8 +222,11 @@ def main():
                         model = model[:-len(EVAL_SUFFIX)]
                     found.append((sub, model, ds, os.path.join(root, fname), is_eval))
                 evals = {(e[1], e[2]) for e in found if e[4]}
-                # an -EVAL log replaces the training log of the same model/dataset
-                entries += [e for e in found if e[4] or (not eval_only and (e[1], e[2]) not in evals)]
+                train = {(e[1], e[2]): e[3] for e in found if not e[4]}
+                # an -EVAL log replaces the training log of the same model/dataset; the training
+                # log (if any) is kept as the last field so its epochs can still be checked
+                entries += [e + (e[3] if not e[4] else train.get((e[1], e[2])),) for e in found
+                            if e[4] or (not eval_only and (e[1], e[2]) not in evals)]
         return entries
 
     def add_rows(entries, table, models):
@@ -214,12 +239,20 @@ def main():
                 return model
             return sub if len(sub_models[sub]) == 1 else f"{sub}/{model}"
 
-        for sub, model, ds, path, is_eval in entries:
-            res, tag = parse_log(path, test_mode=is_eval)
+        for sub, model, ds, path, is_eval, train_path in entries:
+            res, tag, max_epoch = parse_log(path, test_mode=is_eval)
             if res is None:
                 skipped.append(os.path.join(sub, os.path.basename(path)))
                 continue
             name = label(sub, model)
+            need = next((n for pat, n in EPOCH_EXCEPTIONS.items() if fnmatch.fnmatchcase(name, pat)),
+                        args.epochs)
+            if is_eval:  # test-only log: check the matching training log instead, if there is one
+                max_epoch = parse_log(train_path)[2] if train_path else None
+            if args.epochs and train_path and (max_epoch is None or max_epoch < need):
+                short_runs.append((name, ds, max_epoch, need, train_path))
+                if max_epoch is not None and not args.keep_incomplete:
+                    continue  # incomplete run: left out of the table (unverifiable ones are kept)
             if (name, ds) in table:
                 print(f"Warning: duplicate result for {name} / {ds}, keeping {path}",
                       file=sys.stderr)
@@ -437,6 +470,23 @@ def main():
         print(f"\nMarkdown written to {md_path}")
     if csv_path:
         print(f"CSV written to {csv_path}")
+    if args.models:
+        short_runs = [r for r in short_runs if any(fnmatch.fnmatchcase(r[0], p) for p in args.models)]
+    short_runs.sort(key=lambda r: (similarity_key(r[0]), r[1]))
+    incomplete = [r for r in short_runs if r[2] is not None]
+    unverified = [r for r in short_runs if r[2] is None]
+    if incomplete:
+        action = "still shown (--keep_incomplete)" if args.keep_incomplete else "left out of the table"
+        print(f"\nWarning: {len(incomplete)} run(s) did not reach their required epochs "
+              f"({args.epochs}; " + ", ".join(f"{p}: {n}" for p, n in EPOCH_EXCEPTIONS.items())
+              + f"), {action}:", file=sys.stderr)
+        for name, ds, ep, need, path in incomplete:
+            print(f"  {name} / {ds}: {ep}/{need} epochs  ({path})", file=sys.stderr)
+    if unverified:
+        print(f"\nWarning: {len(unverified)} run(s) have no training epochs in the log "
+              f"(test-only run?), cannot verify, still shown:", file=sys.stderr)
+        for name, ds, ep, need, path in unverified:
+            print(f"  {name} / {ds}  ({path})", file=sys.stderr)
     if skipped:
         print("Skipped (unknown dataset or no results): " + ", ".join(skipped), file=sys.stderr)
 
@@ -448,18 +498,7 @@ if __name__ == "__main__":
 
 # cd ~/Animal-ReID/
 # python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants
-# python parse_results.py  --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=4 --exclude Dog
-
-# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=4 --exclude Dog --models Dv3-Parts-Sampled-LoRA Dv3-Parts-Sampled-LoRA-MLP+ Dv3-Parts-Sampled-LoRA-Norm+ Dv3-Parts-NoSmo-LoRA Dv3-Parts-NoSmo-LoRA-MLP+ Dv3-Parts-NoSmo-LoRA-Norm+ Dv3-Parts-No_PtScore_Sampled-LoRA Dv3-Parts-No_PtScore_Sampled-LoRA-MLP+ Dv3-Parts-No_PtScore_Sampled-LoRA-Norm+ Dv3-Parts-No_PtScore-LoRA Dv3-Parts-No_PtScore-LoRA-MLP+ Dv3-Parts-No_PtScore-LoRA-Norm+
-
-
-# python Script/parse_results.py --log_dir=ucf_output/Done/ --col_width=6
-# python Script/parse_results.py --log_dir ucf_output/Done/ --existing_dir ../TransReID/ucf_output/ <other>/ucf_output/ --col_width=6
-# python Script/parse_results.py --log_dir ucf_output/Done/ --existing_dir ../TransReID/ucf_output/ --col_width=6
-
-
-
-
+# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants --models Dv3-Pts-No-CE_Smo-Sigma-LoRA-MLP+ Dv3-Pts-No-CE_Smo-Sigma-LoRA-MLP+Norm Dv3-Pts-No-CE_Smo-Sigma-LoRA-MLP+Norm 
 
 
 

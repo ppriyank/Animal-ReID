@@ -1,14 +1,14 @@
 #!/bin/bash
 
-#SBATCH --job-name=T_6
+#SBATCH --job-name=T_9
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
 #SBATCH -C gmem48
 #SBATCH --gres=gpu:2
-#SBATCH --mem-per-cpu=8G
-#SBATCH -c10
+#SBATCH --mem-per-cpu=6G
+#SBATCH -c8
 #SBATCH --exclude=c4-3
 
 ####SBATCH -C gmemT48 --gres=gpu:turing:2
@@ -113,7 +113,7 @@ LOG=10000
 
 
 items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
-# items=("ELPephants")
+items=("SealID_full")
 LOG=50
 
 # ########## Train 

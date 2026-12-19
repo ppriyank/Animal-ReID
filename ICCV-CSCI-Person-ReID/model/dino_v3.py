@@ -88,6 +88,8 @@ def scaled_dot_product_attention(query, key, value, dropout_p=0.0, scale=None) -
 
 
 class DinoV3Attention(nn.Module):
+    MASK_LOGIT = -1e9   # logit of a masked key in log_prefix_attention (exp -> exactly 0)
+
     def __init__(self, dim, num_heads, qkv_bias=False, attn_drop=0., proj_drop=0., num_prefix_tokens=5, return_atten=None):
         super().__init__()
         self.num_heads = num_heads
@@ -105,7 +107,9 @@ class DinoV3Attention(nn.Module):
         self.proj_drop = nn.Dropout(proj_drop)
         self.return_atten = return_atten
 
-    def log_prefix_attention(self, q, k):
+    
+
+    def log_prefix_attention(self, q, k, attn_mask=None):
         """Log of the head-mean attention of the prefix-token queries (cls / registers / part tokens) over all
         tokens: B x num_prefix_tokens x N, float32, without dropout. Same logits as scaled_dot_product_attention
         (computed in fp32 here), but log_softmax instead of softmax: the softmax underflows to exactly 0 (~100 below the row max) and a 0
@@ -115,10 +119,14 @@ class DinoV3Attention(nn.Module):
         # fp32 even under autocast (only npt rows, cheap): fp16 q @ k^T can overflow to inf -> NaN in log_softmax
         with torch.autocast(device_type=q.device.type, enabled=False):
             logits = (q[:, :, :npt].float() * (1 / math.sqrt(q.size(-1)))) @ k.float().transpose(-2, -1)  # B, H, npt, N
+            if attn_mask is not None:
+                # finite fill, not -inf: logsumexp over heads of an all -inf column gives NaN in backward
+                logits = logits.masked_fill(~attn_mask[:npt], self.MASK_LOGIT)
             log_attn = torch.log_softmax(logits, dim=-1)
         return torch.logsumexp(log_attn, dim=1) - math.log(log_attn.shape[1])       # log mean over heads
 
-    def forward(self, x, rope=None):
+    def forward(self, x, rope=None, attn_mask=None):
+        """attn_mask: optional N x N bool, True = query (row) may attend to key (column)."""
         B, N, C = x.shape
         qkv = self.qkv(x)  # module call so LoRA-wrapped qkv (MergedLinear) contributes its update
         if self.q_bias is not None:
@@ -132,14 +140,14 @@ class DinoV3Attention(nn.Module):
         drop = self.attn_drop if self.training else 0.
 
         if self.return_atten:  
-            x = F.scaled_dot_product_attention(q, k, v, dropout_p=drop)
+            x = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop)
             # explicit softmax(QK^T) so the weights can be returned
             # x, _ = scaled_dot_product_attention(q, k, v, dropout_p=drop)
             # returned in log space (see log_prefix_attention), prefix-token rows only
-            attn_weight = self.log_prefix_attention(q, k)
+            attn_weight = self.log_prefix_attention(q, k, attn_mask)
         else:                  
             # fused kernel, attention weights not materialised          
-            x, attn_weight = F.scaled_dot_product_attention(q, k, v, dropout_p=drop), None
+            x, attn_weight = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, dropout_p=drop), None
 
         x = x.transpose(1, 2).reshape(B, N, C)
         if self.return_atten:
@@ -168,8 +176,8 @@ class DinoV3Block(nn.Module):
         self.drop_path2 = DropPath(drop_path) if drop_path > 0. else nn.Identity()
         self.return_atten = return_atten
 
-    def forward(self, x, rope=None):
-        out = self.attn(self.norm1(x), rope=rope)
+    def forward(self, x, rope=None, attn_mask=None):
+        out = self.attn(self.norm1(x), rope=rope, attn_mask=attn_mask)
         if self.return_atten:
             out, attn_weight = out
         x = x + self.drop_path1(self.gamma_1 * out)
@@ -283,18 +291,23 @@ class DinoV3(nn.Module):
             to_cat.append(self.reg_token.expand(B, -1, -1))
         return to_cat
 
+    def attention_mask(self, N, device):
+        """N x N bool attention mask (True = may attend) shared by every block, or None (full attention)."""
+        return None
+
     def forward_features(self, x, cloth_id=None):
         x, H, W = self.patch_embed(x)
         self._grid = (H, W)
         x = torch.cat(self.prefix_tokens(x.shape[0]) + [x], dim=1)
         rope = self.rope.get_embed(H, W)
+        attn_mask = self.attention_mask(x.shape[1], x.device)
 
         Atten = []  # attention weights of the blocks built with return_atten
         for blk in self.blocks:
             if self.grad_checkpointing and not torch.jit.is_scripting():
-                out = checkpoint(blk, x, rope, use_reentrant=False)
+                out = checkpoint(blk, x, rope, attn_mask, use_reentrant=False)
             else:
-                out = blk(x, rope=rope)
+                out = blk(x, rope=rope, attn_mask=attn_mask)
             if blk.return_atten:
                 x, atten = out
                 Atten.append(atten)
@@ -414,8 +427,13 @@ class DinoV3_Parts(DinoV3):
 
     train: (cls_score, feat, part_feats, part_log_atten, part_score, part_presence_logits)
     eval: part_atten (= exp(part_log_atten))
+
+    parts_no_cls (MODEL.PARTS_NO_CLS): masked self-attention (every block), each part token attends like a cls
+    token to itself and the patches only: not to cls, registers or the other part tokens. cls / registers /
+    patches still attend to the part tokens. A part map's patch mass is 1 - its self-attention share, so
+    Part_Drain_Loss now only penalises a part that attends mostly to itself.
     """
-    def __init__(self, Parts=None, top_k_atten=1, parts_score_lr=1e-2, **kwargs):
+    def __init__(self, Parts=None, top_k_atten=1, parts_score_lr=1e-2, parts_no_cls=None, **kwargs):
         
         assert Parts, "DinoV3_Parts needs the list of part names (cfg.DATA.PARTS)"
         Parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order: same as ImageDataset_Parts
@@ -441,6 +459,17 @@ class DinoV3_Parts(DinoV3):
             blk.return_atten = blk.attn.return_atten = explicit
 
         self.parts_score(parts_score_lr) 
+        self.parts_no_cls = bool(parts_no_cls)
+
+    def attention_mask(self, N, device):
+        if not self.parts_no_cls:
+            return super().attention_mask(N, device)
+        ps, npt = self.part_start, self.num_prefix_tokens
+        mask = torch.ones(N, N, dtype=torch.bool, device=device)
+        mask[ps:npt, :npt] = False      # part queries x every prefix key (cls, registers, part tokens) ...
+        idx = torch.arange(ps, npt, device=device)
+        mask[idx, idx] = True           # ... except itself
+        return mask
 
     def parts_score(self, parts_score_lr):
         self.part_score_optimizer = torch.optim.Adam([self.Parts_score], lr=parts_score_lr)
@@ -502,6 +531,31 @@ class DinoV3_Parts(DinoV3):
 
 
 
+
+class DinoV3_Parts_NMS(DinoV3_Parts):
+    """DinoV3_Parts with non-maximum suppression across parts on the part -> patch attention maps.
+
+    Each spatial patch is kept only in the heatmap of the part that attends to it the most: for patch (h, w),
+    part p keeps its value iff atten[p, h, w] >= atten[q, h, w] for every other part q (ties -> lowest part
+    index, so every patch has exactly one owner). On every other part the patch is set to NMS_LOG_FLOOR
+    (log space, exp -> 0). The maps are compared in log space after the block mean, which gives the same
+    argmax as comparing the probabilities.
+
+    The owner mask is computed without gradient: a part gets no gradient on the patches it lost, so the
+    losses on its map only move the patches it owns. NMS_LOG_FLOOR equals loss.custom_loss._LOG_FLOOR, so
+    the floor stays finite (no inf / NaN in the losses or in their backward).
+    """
+    NMS_LOG_FLOOR = -1e4
+
+    def part_attention(self, Atten):
+        L = super().part_attention(Atten)                                       # B, P, H, W (log)
+        with torch.no_grad():
+            owner = L.argmax(dim=1, keepdim=True)                               # B, 1, H, W: winning part per patch
+            keep = torch.arange(L.shape[1], device=L.device).view(1, -1, 1, 1) == owner   # B, P, H, W
+        return torch.where(keep, L, torch.full_like(L, self.NMS_LOG_FLOOR))
+
+
+
 class DinoV3_Parts_LoRA(DinoV3_Parts):
     TRAINABLE = ('head.', 'norm.', 'fc_norm.', 'cls_token', 'reg_token')   # name prefixes trained besides LoRA
 
@@ -560,9 +614,17 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
         return self.head(feat), feat
 
 
-def _create_dinov3(hf_hub_id, pretrained=True, use_loRA=None, by_parts=None, **kwargs):
+def _create_dinov3(hf_hub_id, pretrained=True, use_loRA=None, by_parts=None, parts_nms_mode=None, **kwargs):
     if by_parts:
-        model = DinoV3_Parts_LoRA(**kwargs) if use_loRA else DinoV3_Parts(**kwargs)
+        # no LoRA variant of the NMS model yet: fail instead of silently training without LoRA
+        assert not (parts_nms_mode and use_loRA), "MODEL.PARTS_NMS with MODEL.LORA is not implemented"
+        if parts_nms_mode:
+            model = DinoV3_Parts_NMS(**kwargs)
+        elif use_loRA:
+            model = DinoV3_Parts_LoRA(**kwargs)
+        else:
+            model = DinoV3_Parts(**kwargs)
+
     elif use_loRA:
         model = DinoV3_LoRA(**kwargs)
     else:
@@ -610,9 +672,12 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
     """ DINOv3 ViT-L/16 (LVD-1689M), CLS-token pooling, ImageNet mean/std """
     Parts = kwargs['config'].DATA.PARTS
     top_k_atten = kwargs['config'].MODEL.TOP_K 
-
     parts_score_lr = kwargs['config'].TRAIN.PART_SCORE_LR
+    parts_nms_mode = kwargs['config'].MODEL.PARTS_NMS 
+    parts_no_cls = kwargs['config'].MODEL.PARTS_NO_CLS
+
     
+
     kwargs.setdefault('global_pool', 'token')
 
     return _create_dinov3('timm/vit_large_patch16_dinov3.lvd1689m', pretrained=pretrained,
@@ -622,6 +687,7 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
                           lora_rank=kwargs['config'].MODEL.LORA_RANK, lora_alpha=kwargs['config'].MODEL.LORA_ALPHA,
                           lora_dropout=kwargs['config'].MODEL.LORA_DROPOUT, lora_mlp=kwargs['config'].MODEL.LORA_MLP,
                           specific_parts=kwargs['config'].TRAIN.SELECT_PARTS, train_norms=kwargs['config'].MODEL.LORA_TRAIN_NORMS,
+                          parts_nms_mode=parts_nms_mode, parts_no_cls=parts_no_cls,
 
                           **kwargs)
 

@@ -1,6 +1,6 @@
 #!/bin/bash
 
-#SBATCH --job-name=A_8
+#SBATCH --job-name=A_9
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
@@ -10,9 +10,9 @@
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
 #SBATCH --exclude=c4-3
+#SBATCH -p gpu --qos=day
 
 ####SBATCH -C gmemT48 --gres=gpu:turing:2
-####SBATCH -p gpu --qos=day
 ###SBATCH -p gpu --qos=short
 ##################SBATCH -p gpu -c12 --qos=preempt 
 ################SBATCH -p gpu -c8 --qos=preempt --exclude=c1-2

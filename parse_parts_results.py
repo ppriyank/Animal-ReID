@@ -312,7 +312,7 @@ if __name__ == "__main__":
 
 
 # cd ~/Animal-ReID/
-# python parse_parts_results.py --tag --col_width=5 --metrics Mass CC JS
+# python parse_parts_results.py --tag --col_width=5 --metrics Mass CC JS --no_second
 # python parse_parts_results.py --col_width=5 --no_second --metrics Mass CC JS --models Dv3-Parts-No-CE_Smo Dv3-Parts-No-CE_Smo_Div Dv3-Parts-No_PtScore_Smooth_CE_Sampled Dv3-Parts-NoSmo 
 # python parse_parts_results.py --col_width=5 --no_second --metrics Mass CC JS --models Dv3-Parts-No-CE_Smo Dv3-Parts-No_PtScore_Smooth_CE_Sampled  
 

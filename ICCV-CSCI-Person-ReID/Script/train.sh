@@ -1,10 +1,10 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_146
+#SBATCH --job-name=M_152
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
-#SBATCH -C gmem24 --gres=gpu:2 --mem-per-cpu=6G 
+#SBATCH -C gmem48 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
 #SBATCH -p gpu --qos=day
 
@@ -245,7 +245,10 @@ TRAIN_LORA() {
     local ADD_NAME=$3
     
     # args: NAME VAR ADD_NAME PARTS(list literal) DATASET...   (quoted so empty / multi-word VAR stays one arg)
-    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Ear','Tail','Legs']"   "iPanda-50" "Amur-Tigers" "GZCD"
+    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Ear','Tail','Legs']"   "GZCD"
+    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth']"                       "SealID_full"
+
+    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Ear','Tail','Legs']"   "iPanda-50" "Amur-Tigers" "GZCD" "ELPephants" 
     TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth']"                       "SealID_full" "Shark-Whale"
     TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Tail','Legs','Wings']" "Pigeons"
 }
@@ -253,45 +256,37 @@ TRAIN_LORA() {
 
 
 
-######### BASELINE (ONLY TRIPLET LOSS ) 
-MODEL=dinov3_l_cloth
-TRAIN_step_FN=None
-NAME=Dv3-No-CE_Pre
-TRAIN_BASELINE $NAME $MODEL $TRAIN_step_FN "MODEL.ID_LOSS_WEIGHT 0.0"
-EVAL $NAME
+# ######### BASELINE (ONLY TRIPLET LOSS ) 
+# MODEL=dinov3_l_cloth
+# TRAIN_step_FN=None
+# NAME=Dv3-No-CE_Pre
+# TRAIN_BASELINE $NAME $MODEL $TRAIN_step_FN "MODEL.ID_LOSS_WEIGHT 0.0"
+# EVAL $NAME
 
 
 
-
-# ######### No CE - No smooth 
-NAME=Dv3-Pts-No-CE_Smo
-# # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 "
-# # EVAL $NAME 
-# REID_VIZ $NAME 
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
-
+# ######### No CE + No Smooth 
 NAME=Dv3-Pts-No-CE_Smo-Crop
 # # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 $CROP"
 # # EVAL $NAME "$CROP"
 # REID_VIZ $NAME 
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 
-NAME=Dv3-Pts-No-CE_Smo-Sigma
-# # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA"
-# # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
-# REID_VIZ $NAME 
+
+# ######### No CE + No Smooth + NMS 
+NAME=Dv3-Pts-No-CE_Smo-Crop+NMS 
+TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.PARTS_NMS True $CROP"
+EVAL $NAME "$CROP"
+REID_VIZ $NAME 
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 
-
-NAME=Dv3-Pts-No-CE_Smo-Sigma-Crop
-# # TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA $CROP"
-# # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
-# REID_VIZ $NAME 
+# ######### No CE + No Smooth + NO CLS / REGISTER
+NAME=Dv3-Pts-No-CE_Smo-Crop+NoCls+NoReg 
+TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.PARTS_NO_CLS True TRAIN.PART_DRAIN_WT 0.0 $CROP"
+EVAL $NAME "$CROP"
+REID_VIZ $NAME 
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
+
 
 
 
@@ -303,7 +298,7 @@ NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp
 # # EVAL $NAME
 # REID_VIZ $NAME 
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
+
 
 
 NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop
@@ -311,24 +306,14 @@ NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop
 # # EVAL $NAME "$CROP"
 # REID_VIZ $NAME 
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
+
 
 
 NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma
 # # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA"
-# # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
+# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
 # REID_VIZ $NAME 
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
-
-
-
-NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop
-# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA $CROP"
-# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
-# REID_VIZ $NAME 
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 
 
 
@@ -336,8 +321,16 @@ NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop
 
 
 
-# Design transofrmer removing class / register token draining completely ... loss funciton in model design 
-# Design transofrmer one spatial patch can belong to only one parts class token 
+    
+
+    
+
+
+
+
+
+
+
 # Row 4 visualization is much sharper than row 2
 
 

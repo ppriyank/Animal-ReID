@@ -299,3 +299,5 @@ _C.TRAIN.PART_SCORE_GAMMA = 2.0  # sharpness of the weighting; 0 = equal weights
 _C.TRAIN.PART_SCORE_LR = 1e-2    # constant Adam lr of Parts_score (own optimizer, not grad-clipped)
 _C.TRAIN.SELECT_PARTS = None 
 
+_C.MODEL.PARTS_NMS = None 
+_C.MODEL.PARTS_NO_CLS = None 
