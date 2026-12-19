@@ -379,26 +379,33 @@ class DinoV3(nn.Module):
 
 
 class DinoV3_LoRA(DinoV3):
-    def __init__(self, lora_rank=1, qkv_bias=False, **kwargs):
-        super().__init__(qkv_bias=qkv_bias, new_params=['lora'], **kwargs)
-        from model.utils.lora import MergedLinear , Linear
-        
-        for name, param in self.named_parameters():
-            if 'head' in name: continue 
-            if "norm" in name:continue 
-            param.requires_grad = False
-        
-        for i in range(len(self.blocks)):
-            # 3 means query , key, value 
-            # qkv bias (if any) lives in attn.q_bias / attn.v_bias, so the fused linear has none
-            # merge_weights=False: weights are never folded in on .eval(), so saved checkpoints hold the
-            # pretrained weight + separate lora_A/B and reloading never applies the delta twice
-            self.blocks[i].attn.qkv = MergedLinear(self.embed_dim, self.embed_dim * 3, r=lora_rank, enable_lora=[True, True, True], bias=False, merge_weights=False)
-            # d_value == dim (output dim happens to be transformer dim)
-            self.blocks[i].attn.proj = Linear(self.embed_dim, self.embed_dim, r=lora_rank, merge_weights=False)
-        self._print_trainable_params()
-        
+    TRAINABLE = ('head.', 'norm.', 'fc_norm.', 'cls_token', 'reg_token')   # name prefixes trained besides LoRA
 
+    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, train_norms=False, **kwargs):
+        super().__init__(qkv_bias=qkv_bias, new_params=['lora'], **kwargs)
+
+        from model.utils.lora import MergedLinear, Linear
+        lora = dict(r=lora_rank, lora_alpha=lora_alpha, lora_dropout=lora_dropout, merge_weights=False)
+
+        for name, param in self.named_parameters():
+            param.requires_grad = name.startswith(self.TRAINABLE)
+        
+        if train_norms:   # every LayerNorm (incl. block norm1 / norm2), on top of the trainable prefixes
+            for m in self.modules():
+                if isinstance(m, nn.LayerNorm):
+                    m.requires_grad_(True)
+
+        # LoRA layers freeze their own weight / bias: only lora_A / lora_B train
+        for blk in self.blocks:
+            # qkv bias (if any) lives in attn.q_bias / attn.v_bias, so the fused linear has none
+            blk.attn.qkv = MergedLinear(self.embed_dim, self.embed_dim * 3, enable_lora=[True, True, True],
+                                        bias=False, **lora)
+            blk.attn.proj = Linear(self.embed_dim, self.embed_dim, **lora)
+            if lora_mlp:
+                for child, m in list(blk.mlp.named_children()):
+                    if isinstance(m, nn.Linear):
+                        setattr(blk.mlp, child, Linear(m.in_features, m.out_features, bias=m.bias is not None, **lora))
+        self._print_trainable_params()
 
 
 
@@ -626,6 +633,14 @@ def _create_dinov3(hf_hub_id, pretrained=True, use_loRA=None, by_parts=None, par
             model = DinoV3_Parts(**kwargs)
 
     elif use_loRA:
+        # the *_cloth factories do not pass the LoRA settings: take them from the config, as the parts factory does
+        cfg = kwargs.get('config')
+        if cfg is not None:
+            kwargs.setdefault('lora_rank', cfg.MODEL.LORA_RANK)
+            kwargs.setdefault('lora_alpha', cfg.MODEL.LORA_ALPHA)
+            kwargs.setdefault('lora_dropout', cfg.MODEL.LORA_DROPOUT)
+            kwargs.setdefault('lora_mlp', cfg.MODEL.LORA_MLP)
+            kwargs.setdefault('train_norms', cfg.MODEL.LORA_TRAIN_NORMS)
         model = DinoV3_LoRA(**kwargs)
     else:
         model = DinoV3(**kwargs)

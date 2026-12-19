@@ -1,10 +1,10 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_152
+#SBATCH --job-name=M_163
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
-#SBATCH -C gmem48 --gres=gpu:2 --mem-per-cpu=6G 
+#SBATCH -C gmem16 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
 #SBATCH -p gpu --qos=day
 
@@ -129,6 +129,10 @@ SOLVER_ARGS="DATA.BATCH_SIZE $BATCH DATA.NUM_INSTANCES $NUM_INSTANCES SOLVER.WAR
 
 SIGMA=~/Animal-ReID/Datasets/Animal_Parts/part_sigma.json
 CROP="DATA.PART_CROP 0.5 DATA.PART_CROP_MIN 0.0 DATA.PART_CROP_PROB 0.8"
+# LoRA fine-tuning solver / adapter args: global (not local) so call sites can pass "$LORA_ARGS" in VAR
+LORA_ARGS="SOLVER.OPTIMIZER_NAME AdamW SOLVER.BASE_LR 1e-4 SOLVER.WARMUP_LR 1e-6 SOLVER.WARMUP_EPOCHS 2 \
+    SOLVER.WEIGHT_DECAY 0.01 SOLVER.WEIGHT_DECAY_BIAS 0.0 SOLVER.BIAS_LR_FACTOR 1 \
+    MODEL.LORA_RANK 8 MODEL.LORA_ALPHA 16"
 
 
 
@@ -163,7 +167,6 @@ TRAIN() {
     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt
 }
 
-
 TRAIN_BASELINE() {
     local NAME=$1
     local MODEL=$2
@@ -184,7 +187,6 @@ TRAIN_BASELINE() {
     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt
 }
 
-
 REID_VIZ() {
     local NAME=$1
     local VAR=$2
@@ -203,8 +205,6 @@ REID_VIZ() {
     done
 }
 
-
-
 ### ReID Specific Parts Based LoRA
 TRAIN_PARTS_LORA() {
     local NAME=$1
@@ -214,9 +214,6 @@ TRAIN_PARTS_LORA() {
     shift 4
     local items=("$@")        # remaining args = datasets
 
-    local LORA_ARGS="SOLVER.OPTIMIZER_NAME AdamW SOLVER.BASE_LR 1e-4 SOLVER.WARMUP_LR 1e-6 SOLVER.WARMUP_EPOCHS 2 \
-        SOLVER.WEIGHT_DECAY 0.01 SOLVER.WEIGHT_DECAY_BIAS 0.0 SOLVER.BIAS_LR_FACTOR 1 \
-        MODEL.LORA_RANK 8 MODEL.LORA_ALPHA 16"
     
     local DATASET NAME_LOCAL   # keep the global DATASET (Animal_Parts) for later EVAL / TRAIN calls
     
@@ -245,24 +242,75 @@ TRAIN_LORA() {
     local ADD_NAME=$3
     
     # args: NAME VAR ADD_NAME PARTS(list literal) DATASET...   (quoted so empty / multi-word VAR stays one arg)
-    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Ear','Tail','Legs']"   "GZCD"
-    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth']"                       "SealID_full"
+    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Ear','Tail','Legs']"   "ELPephants" 
+    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Ear','Legs']"   "iPanda-50"
+    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Tail']"                       "SealID_full"
+    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Tail','Legs']"                "Shark-Whale"
 
-    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Ear','Tail','Legs']"   "iPanda-50" "Amur-Tigers" "GZCD" "ELPephants" 
-    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth']"                       "SealID_full" "Shark-Whale"
-    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Tail','Legs','Wings']" "Pigeons"
+    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Ear','Tail','Legs']"   "iPanda-50" "Amur-Tigers" "GZCD" "ELPephants" 
+    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth']"                       "SealID_full" "Shark-Whale"
+    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Tail','Legs','Wings']" "Pigeons"
+}
+
+TRAIN_BASELINE_REID() {
+    local NAME=$1
+    local MODEL=$2
+    local ADD_NAME=$3
+    local VAR=$4
+
+    # BASE_LR x NUM_GPU (linear, not scaled by BATCH). A SOLVER.BASE_LR in VAR still wins (it comes later on the command line).
+    local LR=$(awk -v lr=$BASE_LR -v n=$NUM_GPU 'BEGIN{printf "%.3e", lr*n}')
+    echo "Global batch $((BATCH*NUM_GPU)) ($BATCH x $NUM_GPU GPUs) -> BASE_LR $LR, warmup $WARMUP epochs" | tee -a ucf_output/$NAME-$SEED.txt
+
+    
+    local DATASET NAME_LOCAL   # keep the global DATASET (Animal_Parts) for later EVAL / TRAIN calls
+    
+    local items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
+    local LOG=50
+    
+    BASE_WT=Dump/$NAME-$SEED/"$MODEL"_best.pth   
+    # ########## Train Vanilla Dinov3
+    for DATASET in "${items[@]}"; do
+        echo "$DATASET"
+        NAME_LOCAL="$NAME"-$ADD_NAME-$DATASET-$SEED
+
+        CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+            train.py --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+            MODEL.NAME $MODEL TEST.WEIGHT $BASE_WT $VAR \
+            OUTPUT_DIR $NAME_LOCAL SOLVER.SEED $SEED >> ucf_output/$NAME_LOCAL.txt    
+
+        echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME_LOCAL.txt
+        ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
+        WT=Dump/$NAME_LOCAL/"$MODEL"_best.pth
+        CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+            train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+            MODEL.NAME $MODEL $VAR \
+            TEST.WEIGHT $WT OUTPUT_DIR $NAME_LOCAL/eval SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME_LOCAL.txt   
+
+    done
 }
 
 
 
 
-# ######### BASELINE (ONLY TRIPLET LOSS ) 
-# MODEL=dinov3_l_cloth
-# TRAIN_step_FN=None
-# NAME=Dv3-No-CE_Pre
+######### BASELINE (ONLY TRIPLET LOSS ) 
+MODEL=dinov3_l_cloth
+TRAIN_step_FN=None
+NAME=Dv3-No-CE_Pre
 # TRAIN_BASELINE $NAME $MODEL $TRAIN_step_FN "MODEL.ID_LOSS_WEIGHT 0.0"
 # EVAL $NAME
+TRAIN_BASELINE_REID $NAME $MODEL "E2E"
+TRAIN_BASELINE_REID $NAME $MODEL "LoRA+MLP+Norm" "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True $LORA_ARGS"
+  
 
+
+# ######### No CE - No smooth 
+NAME=Dv3-Pts-No-CE_Smo
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 "
+# EVAL $NAME 
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 
 
 # ######### No CE + No Smooth 
@@ -273,65 +321,56 @@ NAME=Dv3-Pts-No-CE_Smo-Crop
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
 
 
-# ######### No CE + No Smooth + NMS 
-NAME=Dv3-Pts-No-CE_Smo-Crop+NMS 
-TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.PARTS_NMS True $CROP"
-EVAL $NAME "$CROP"
-REID_VIZ $NAME 
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+# # ######### No CE + No Smooth + NMS 
+# NAME=Dv3-Pts-No-CE_Smo-Crop+NMS 
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.PARTS_NMS True $CROP"
+# EVAL $NAME "$CROP"
+# REID_VIZ $NAME 
+# # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+
+
 
 # ######### No CE + No Smooth + NO CLS / REGISTER
-NAME=Dv3-Pts-No-CE_Smo-Crop+NoCls+NoReg 
-TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.PARTS_NO_CLS True TRAIN.PART_DRAIN_WT 0.0 $CROP"
-EVAL $NAME "$CROP"
-REID_VIZ $NAME 
+# NAME=Dv3-Pts-No-CE_Smo-Crop+NoCls+NoReg 
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.PARTS_NO_CLS True TRAIN.PART_DRAIN_WT 0.0 $CROP"
+# EVAL $NAME "$CROP"
+# REID_VIZ $NAME 
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-
-
-
 
 
 
 # ######### no parts score + Sampling     
 NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp
-# # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
-# # EVAL $NAME
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 "
+# EVAL $NAME
 # REID_VIZ $NAME 
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-
-
-
-NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop
-# # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 $CROP"
-# # EVAL $NAME "$CROP"
-# REID_VIZ $NAME 
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 
 
 NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma
-# # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA"
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA"
 # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
 # REID_VIZ $NAME 
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 
 
+NAME=Dv3-Pts-No-CE_Smo-Sigma-Crop
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA $CROP"
+# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP"
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 
 
+NAME=Dv3-Pts-No-CE_Smo-Sigma
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA"
+# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA"
+# REID_VIZ $NAME 
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True" "MLP+"
 
-
-
-    
-
-    
-
-
-
-
-
-
-
-# Row 4 visualization is much sharper than row 2
 
 
 

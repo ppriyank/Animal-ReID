@@ -21,6 +21,7 @@ Re-run any time new logs appear:
     python parse_results.py --log_dir ../../TransReID/ucf_output --eval_only   # TransReID test runs
     python parse_results.py --log_dir ucf_output/Done other/Done  # several dirs, one table
     python parse_results.py --exclude Dog Pigeons  # leave datasets out of the table and the Avg
+    python parse_results.py --exclude_dir Old 'Dinov2*' Done/Tmp  # skip these subfolders while searching
     python parse_results.py --models TransReID 'Dv3*'  # compare selected models only
     python parse_results.py --no_second            # highlight only the best value per column
     python parse_results.py --epochs 120           # warn about runs that stopped before epoch 120 (0 = off)
@@ -161,6 +162,10 @@ def main():
                     help="write markdown (optional path, default: <log_dir>/../results_table.md)")
     ap.add_argument("--exclude", nargs="+", default=[], metavar="DATASET",
                     help=f"datasets to leave out of the table and the Avg (choices: {', '.join(DATASETS)})")
+    ap.add_argument("--exclude_dir", nargs="+", default=[], metavar="FOLDER",
+                    help="folders to skip (with everything inside) while searching --log_dir and "
+                         "--existing_dir: a folder name ('Old'), a path relative to the searched dir "
+                         "('Done/Tmp') or an absolute/cwd-relative path; shell-style wildcards allowed")
     ap.add_argument("--no_sota", action="store_true", help="hide the SOTA reference row")
     ap.add_argument("--tag", action="store_true", help="show B/* source tags next to mINP")
     ap.add_argument("--col_width", type=int, default=0,
@@ -179,6 +184,15 @@ def main():
     ap.add_argument("--keep_incomplete", action="store_true",
                     help="still report results of runs that did not reach their required epochs "
                          "(by default they are left out of the table, CSV and markdown)")
+    # argparse silently keeps only the last of a repeated option (e.g. a 2nd --existing_dir
+    # replaces the first list), so refuse repeats instead
+    seen = set()
+    for tok in sys.argv[1:]:
+        flag = tok.split("=", 1)[0]
+        if flag.startswith("--"):
+            if flag in seen:
+                ap.error(f"{flag} given more than once; list all its values after a single {flag}")
+            seen.add(flag)
     args = ap.parse_args()
     args.no_tag = not args.tag
     excluded = set()
@@ -192,6 +206,15 @@ def main():
     csv_path = (args.csv or default_base + ".csv") if args.csv is not None else None
     md_path = (args.md or default_base + ".md") if args.md is not None else None
 
+    exclude_abs = [os.path.abspath(p) for p in args.exclude_dir]
+
+    def dir_excluded(path, rel):
+        """True if folder `path` (`rel` = path relative to the searched log dir) matches --exclude_dir."""
+        name = os.path.basename(path)
+        return any(fnmatch.fnmatchcase(name, p) or fnmatch.fnmatchcase(rel, p.rstrip("/"))
+                   for p in args.exclude_dir) or \
+            any(fnmatch.fnmatchcase(path, p) for p in exclude_abs)
+
     # ---- collect logs recursively, grouped by subfolder ----
     skipped = []
     short_runs = []  # (row label, dataset, epochs reached or None, path)
@@ -203,10 +226,13 @@ def main():
             if not os.path.isdir(log_dir):
                 print(f"Warning: {log_dir} not found, skipped", file=sys.stderr)
                 continue
+            if dir_excluded(log_dir, "."):
+                continue
             for root, dirs, files in os.walk(log_dir):
-                dirs.sort()
                 sub = os.path.relpath(root, log_dir)
                 sub = "" if sub == "." else sub
+                dirs[:] = sorted(d for d in dirs
+                                 if not dir_excluded(os.path.join(root, d), os.path.join(sub, d)))
                 found = []
                 for fname in sorted(files):
                     if not fname.endswith(".txt"):
@@ -497,8 +523,41 @@ if __name__ == "__main__":
 
 
 # cd ~/Animal-ReID/
-# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants
-# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants --models Dv3-Pts-No-CE_Smo-Sigma-LoRA-MLP+ Dv3-Pts-No-CE_Smo-Sigma-LoRA-MLP+Norm Dv3-Pts-No-CE_Smo-Sigma-LoRA-MLP+Norm 
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants 
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog --exclude_dir Not_needed
 
 
+
+# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants \
+#     --models Dinov3-L  \
+#     Dv3-Pts-No-CE_Smo-LoRA-MLP+Norm  \
+#     Dv3-Pts-No-CE_Smo-Crop-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-Sigma-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-Sigma-Crop-LoRA-MLP+Norm \
+#     \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop-LoRA-MLP+Norm
+    
+
+
+# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants \
+#     --models Dinov3-L \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop-LoRA-MLP+Norm
+    
+
+
+
+
+# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants \
+#     --models Dinov3-L  \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-LoRA-MLP+Norm \
+#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop-LoRA-MLP+Norm
+    
 
