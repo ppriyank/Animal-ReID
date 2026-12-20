@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=C_13
+#SBATCH --job-name=C_15
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem32
+#SBATCH -C gmem24
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
@@ -78,12 +78,11 @@ ROOT=/home/c3-0/datasets/Animals_ReID/
 CONFIG=configs/ltcc_eva02_l_cloth.yml
 SEED=1244
 
-items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons")
-items=("ELPephants")
+items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
 LOG=50
 
-# items=("Dog")
-# LOG=10000
+items=("Dog")
+LOG=10000
 
 
 # MODEL=eva02_img_extra_token
@@ -117,28 +116,28 @@ LOG=50
 # MODEL=dinov3_l_cloth
 # NAME_TAG=Dv3_Image
 
-MODEL=dinov2_l_cloth
-NAME_TAG=Dv2_Image
+# MODEL=dinov2_l_cloth
+# NAME_TAG=Dv2_Image
 
 
-# ########## Train Vanilla Dinov3
-for DATASET in "${items[@]}"; do
-    echo "$DATASET"
-    NAME="$DATASET"_$NAME_TAG
+# # ########## Train Vanilla Dinov3
+# for DATASET in "${items[@]}"; do
+#     echo "$DATASET"
+#     NAME="$DATASET"_$NAME_TAG
 
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-        MODEL.NAME $MODEL \
-        OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
+#     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+#         train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+#         MODEL.NAME $MODEL \
+#         OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
 
-    echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
-    ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
-    WT=Dump/$NAME/"$MODEL"_best.pth
-    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
-        train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-        MODEL.NAME $MODEL DATA.TEST_BATCH 10 \
-        TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
-done
+#     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
+#     ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
+#     WT=Dump/$NAME/"$MODEL"_best.pth
+#     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+#         train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+#         MODEL.NAME $MODEL DATA.TEST_BATCH 10 \
+#         TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
+# done
 
 
 # # ########## Train EVA-L
@@ -161,6 +160,32 @@ done
 
 
 
+
+
+### LoRA Based Training
+MODEL=dinov3_l_cloth
+NAME_TAG=Dv3_LoRA+MLP+Norm
+LORA_ARGS="SOLVER.OPTIMIZER_NAME AdamW SOLVER.BASE_LR 1e-4 SOLVER.WARMUP_LR 1e-6 SOLVER.WARMUP_EPOCHS 2 \
+    SOLVER.WEIGHT_DECAY 0.01 SOLVER.WEIGHT_DECAY_BIAS 0.0 SOLVER.BIAS_LR_FACTOR 1 \
+    MODEL.LORA_RANK 8 MODEL.LORA_ALPHA 16 MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True"
+
+for DATASET in "${items[@]}"; do
+    echo "$DATASET"
+    NAME="$DATASET"_$NAME_TAG
+
+    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+        train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+        MODEL.NAME $MODEL $LORA_ARGS \
+        OUTPUT_DIR $NAME SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt    
+
+    echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt    
+    ########## EVAL (checkpoint is saved as <MODEL.NAME>_best.pth; MODEL.NAME must match to rebuild the same backbone)
+    WT=Dump/$NAME/"$MODEL"_best.pth
+    CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
+        train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
+        MODEL.NAME $MODEL DATA.TEST_BATCH 10 $LORA_ARGS \
+        TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
+done
 
 
 

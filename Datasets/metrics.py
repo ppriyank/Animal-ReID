@@ -30,6 +30,50 @@ def cosine_similarity(qf, gf, eps = 1e-7):
     return dist_mat.cpu().numpy()
 
 
+def unpack_part_feats(feats, num_parts, feat_norm=True):
+    """feats: N x (D + P*D + P) packed by DinoV3_Parts_LoRA with TEST.PART_MATCH = [cls | parts | gates]
+    -> cls N x D, parts N x P x D, gates N x P. feat_norm L2-normalises cls and every part separately."""
+    P = num_parts
+    F = feats.shape[1]
+    assert (F - P) % (P + 1) == 0, \
+        f"part-match feature of width {F} is not D + {P}*D + {P}: the model must be DinoV3_Parts_LoRA with TEST.PART_MATCH True"
+    D = (F - P) // (P + 1)
+    feats = feats.float()
+    cls, parts, gates = feats[:, :D], feats[:, D:D + P * D].reshape(-1, P, D), feats[:, D + P * D:]
+    if feat_norm:
+        cls = torch.nn.functional.normalize(cls, dim=1, p=2)
+        parts = torch.nn.functional.normalize(parts, dim=2, p=2)
+    return cls, parts, gates
+
+
+def part_match_distance(q, g, weight=1.0):
+    """q, g: (cls, parts, gates) from unpack_part_feats (on the same device) -> Q x G distance:
+    d(cls_q, cls_g) + weight * sum_p w_p d(part_q[p], part_g[p]) / max(1, sum_p w_p),   w_p = gate_q[p] * gate_g[p].
+    The clamp (as in the training feature fusion) fades the part term out when no part is visible in both images."""
+    q_cls, q_parts, q_gate = q
+    g_cls, g_parts, g_gate = g
+    d = torch.cdist(q_cls, g_cls)
+    num = torch.zeros_like(d)
+    den = torch.zeros_like(d)
+
+    for p in range(q_parts.shape[1]):
+        w = q_gate[:, p, None] * g_gate[None, :, p]
+        num += w * torch.cdist(q_parts[:, p], g_parts[:, p])
+        den += w
+    return d + weight * num / den.clamp(min=1.0)
+
+
+def part_match_distmat(qf, gf, num_parts, weight=1.0, feat_norm=True, chunk_size=1024):
+    """Dense Q x G numpy distmat of part_match_distance, computed on the GPU in query chunks."""
+    device = torch.device('cuda', torch.cuda.current_device()) if torch.cuda.is_available() else torch.device('cpu')
+    g = [t.to(device) for t in unpack_part_feats(gf, num_parts, feat_norm)]
+    out = []
+    for s in range(0, qf.shape[0], chunk_size):
+        q = [t.to(device) for t in unpack_part_feats(qf[s:s + chunk_size], num_parts, feat_norm)]
+        out.append(part_match_distance(q, g, weight).cpu())
+    return torch.cat(out, dim=0).numpy()
+
+
 def eval_func(distmat, q_pids, g_pids, q_camids, g_camids,  max_rank=50, exclude_self=False):
     """Evaluation with market1501 metric
         Key: for each query identity, its gallery images from the same camera view are discarded.
@@ -142,8 +186,12 @@ class R1_mAP_Aniamls_eval():
                          the other N-1 are the gallery (num_query is ignored).
     leave_one_out=False: classic split, first num_query feats = query, rest = gallery.
     """
-    def __init__(self, num_query=None, max_rank=50, feat_norm=True, reranking=False, leave_one_out=True, length=None):
+    def __init__(self, num_query=None, max_rank=50, feat_norm=True, reranking=False, leave_one_out=True, length=None,
+                 part_match=None):
         super(R1_mAP_Aniamls_eval, self).__init__()
+        # part_match: None (one feature per image) or dict(num_parts=P, weight=w): packed [cls | parts | gates]
+        # features scored with part_match_distance (cls distance + w * part-to-part distance)
+        self.part_match = part_match
         if not leave_one_out:
             assert num_query is not None, "num_query is required when leave_one_out=False"
         self.num_query = num_query
@@ -171,7 +219,7 @@ class R1_mAP_Aniamls_eval():
         pids = torch.cat(self.pids, dim=0)
         camids = torch.cat(self.camids, dim=0)
         feats, pids, camids = _gather_all([feats, pids, camids], self.length)
-        if self.feat_norm:
+        if self.feat_norm and not self.part_match:   # part_match normalises cls and each part on its own
             print("The test feature is normalized")
             feats = torch.nn.functional.normalize(feats, dim=1, p=2)  # along channel
         pids = pids.numpy()
@@ -195,10 +243,14 @@ class R1_mAP_Aniamls_eval():
             g_camids = camids[self.num_query:]
         
         if self.reranking:
+            assert not self.part_match, "Re-ranking with part matching is not implemented"
             print('=> Enter reranking')
             # distmat = re_ranking(qf, gf, k1=20, k2=6, lambda_value=0.3)
             distmat = re_ranking(qf, gf, k1=50, k2=15, lambda_value=0.3)
 
+        elif self.part_match:
+            distmat = part_match_distmat(qf, gf, self.part_match['num_parts'], self.part_match['weight'], self.feat_norm)
+            print('=> Computed DistMat with part matching (cls + {} x parts)'.format(self.part_match['weight']), distmat.shape)
         else:
             distmat = euclidean_distance(qf, gf)
             print('=> Computed DistMat with euclidean_distance', distmat.shape)
@@ -228,14 +280,17 @@ class R1_mAP_Aniamls_eval():
 
 @torch.no_grad()
 def eval_func_chunked(qf, gf, q_pids, g_pids, q_camids, g_camids, max_rank=50, exclude_self=False,
-                      q_index=None, chunk_size=512, device=None):
+                      q_index=None, chunk_size=512, device=None, part_match=None, feat_norm=True):
     """Returns UNNORMALISED sums: (cmc_sum[max_rank], AP_sum, INP_sum, num_valid_q).
 
     q_index: column of each query inside the gallery (needed for exclude_self when qf is a
              slice of gf, e.g. one rank's share of the queries).
     """
     device = device or (torch.device('cuda') if torch.cuda.is_available() else torch.device('cpu'))
-    gf = gf.to(device, torch.float32)
+    if part_match:   # packed [cls | parts | gates]: unpack the gallery once, each query chunk in the loop
+        g_unpacked = [t.to(device) for t in unpack_part_feats(gf, part_match['num_parts'], feat_norm)]
+    else:
+        gf = gf.to(device, torch.float32)
     g_pids = torch.as_tensor(g_pids, device=device)
     g_camids = torch.as_tensor(g_camids, device=device)
     q_pids = torch.as_tensor(q_pids, device=device)
@@ -257,7 +312,12 @@ def eval_func_chunked(qf, gf, q_pids, g_pids, q_camids, g_camids, max_rank=50, e
     for s in range(0, num_q, chunk_size):
         e = min(s + chunk_size, num_q)
         B = e - s
-        d = torch.cdist(qf[s:e].to(device, torch.float32), gf)                  # (B, G)
+        if part_match:
+            q_unpacked = [t.to(device) for t in unpack_part_feats(qf[s:e], part_match['num_parts'], feat_norm)]
+            d = part_match_distance(q_unpacked, g_unpacked, part_match['weight'])  # (B, G)
+            del q_unpacked
+        else:
+            d = torch.cdist(qf[s:e].to(device, torch.float32), gf)              # (B, G)
         same_pid = q_pids[s:e, None] == g_pids[None, :]
         # removed from the ranking: same pid & same cam (market1501 rule), plus self
         invalid = same_pid & (q_camids[s:e, None] == g_camids[None, :])
@@ -304,7 +364,7 @@ class R1_mAP_Animals_eval_chunked(R1_mAP_Aniamls_eval):
         camids = torch.cat(self.camids, dim=0)
         feats, pids, camids = _gather_all([feats, pids, camids], self.length)
         feats = feats.float()
-        if self.feat_norm:
+        if self.feat_norm and not self.part_match:   # part_match normalises cls and each part on its own
             print("The test feature is normalized")
             feats = torch.nn.functional.normalize(feats, dim=1, p=2)
 
@@ -330,7 +390,7 @@ class R1_mAP_Animals_eval_chunked(R1_mAP_Aniamls_eval):
             q_src[my_q], gf, q_pid_src[my_q], g_pids, q_cam_src[my_q], g_camids,
             max_rank=self.max_rank, exclude_self=self.leave_one_out,
             q_index=my_q if self.leave_one_out else None,
-            chunk_size=self.chunk_size, device=device)
+            chunk_size=self.chunk_size, device=device, part_match=self.part_match, feat_norm=self.feat_norm)
 
         stats = torch.cat([cmc_sum, ap_sum.view(1), inp_sum.view(1), n_valid.view(1)])
         if distributed:

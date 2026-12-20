@@ -26,7 +26,7 @@ from collections import defaultdict
 import pickle
 import sys 
 from torchvision.utils import save_image 
-from .eval_animals import test_animals, test_key_points_animals
+from .eval_animals import test_animals, test_key_points_animals, test_parts_and_reid
 
 def default_img_loader(cfg, data, ):
     text = None
@@ -110,7 +110,10 @@ def evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, 
         # a model without part tokens (no-parts baseline, e.g. dinov3_l_cloth) has no part attention: on Animal_Parts
         # it gets ReID retrieval instead (leave-one-out on the test split, pid = species / breed; singletons skipped)
         has_parts = hasattr(model.module if hasattr(model, 'module') else model, 'num_parts')
-        if ('Animal_Parts' in cfg.DATA.DATASET or no_eval) and has_parts:
+        if 'Animal_Parts' in cfg.DATA.DATASET and has_parts and not no_eval and cfg.TEST.SELECT_REID_WT:
+            # part localisation + ReID of the fused feature (TEST.SELECT_PART_WT / SELECT_REID_WT)
+            rank1, mAP = test_parts_and_reid(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)
+        elif ('Animal_Parts' in cfg.DATA.DATASET or no_eval) and has_parts:
             rank1, mAP = test_key_points_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump, no_eval=no_eval)
         else:
             rank1, mAP, mINP = test_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)
@@ -260,7 +263,11 @@ def evaluator_gen(cfg, dataset):
         evaluator = R1_mAP_eval_LaST(num_query=dataset.num_query_imgs, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM, q_length = len(dataset.query) , g_length = len(dataset.gallery))
         evaluator.reset()
     elif cfg.ANIMAL_MODE:
-        evaluator = build_animal_evaluator(cfg.DATA.DATASET, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM == 'yes', length = len(dataset.test))
+        part_match = None
+        if cfg.TEST.PART_MATCH:   # same de-duplicated part list as DinoV3_Parts
+            part_match = dict(num_parts=len(dict.fromkeys(cfg.DATA.PARTS)), weight=cfg.TEST.PART_MATCH_WT)
+        evaluator = build_animal_evaluator(cfg.DATA.DATASET, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM == 'yes', length = len(dataset.test),
+                                           part_match=part_match)
         evaluator.reset()
     else:
         evaluator = R1_mAP_eval(dataset.num_query_imgs, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM, length = len(dataset.query) + len(dataset.gallery))

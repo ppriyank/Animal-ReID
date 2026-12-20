@@ -6,6 +6,10 @@ or  <MODEL>-<DATASET>-<SEED>.txt  (e.g. Dv3-Parts-LoRA-Amur-Tigers-1244.txt).
 log_dir is searched recursively. Logs inside a subfolder (e.g. Done/Dinov3-B/...) are reported
 under the subfolder name as the row label; if a subfolder holds several different models, the
 row label becomes <subfolder>/<model>. Logs directly in log_dir use <MODEL> from the filename.
+A "new_run" folder inside a model's folder (e.g. Done/Dinov3-B/new_run/) holds re-runs: they get
+their own row ("└ new_run") right under the model's row, and --models <model> selects both rows.
+--fill_new_run fills the datasets missing from a new_run row with the parent model's results;
+--no_new_run leaves all new_run folders out.
 For every log the "final" number is chosen as:
   1. the last test-mode evaluation ("==> EVAL: ..."), if the log has one   [tag: T]
   2. else the validation block matching the final "Best Rank-1 X, Best Map Y" line [tag: B]
@@ -50,6 +54,8 @@ RE_EVAL = re.compile(r"==> EVAL: Rank-1")
 RE_EPOCH = re.compile(r"Epoch(?:\[|:\s*)(\d+)")  # "Epoch[12] Iteration..." / "Validation Results - Epoch: 12"
 # required epochs per model (shell-style pattern on the row label); others use --epochs
 EPOCH_EXCEPTIONS = {"TransReID*": 120, "RotTrans*": 120, "AdaFreq*": 150}
+# incomplete runs still shown for these datasets when the log comes from these repos (DINOv3/v2, EVA-02 ...)
+INCOMPLETE_OK = {"Dog": ["ICCV-CSCI-Person-ReID"]}
 EVAL_SUFFIX = "-EVAL"  # <DATASET>_<MODEL>-EVAL.txt = test-mode run of <MODEL>
 
 # Published SOTA per dataset, values in SOTA_METRICS order. Shown as the first row, not ranked.
@@ -70,6 +76,18 @@ SOTA  =  {}
 SOTA_ROW = None 
 AVG = "Avg"        # extra column group: mean of each metric over the datasets a model has
 PARTIAL = "†"      # marks an Avg computed over fewer than all datasets (not ranked)
+NEW_RUN = "new_run"  # <model folder>/new_run/ = re-runs of that model, shown as a 2nd row under it
+
+
+def parent_of(name):
+    """Row label of the model a new_run row belongs to (the name itself for ordinary rows)."""
+    suffix = "/" + NEW_RUN
+    return name[:-len(suffix)] if name.endswith(suffix) else name
+
+
+def row_key(name):
+    """Sort key: similar names adjacent, a model's new_run row directly below the model."""
+    return similarity_key(parent_of(name)), name != parent_of(name)
 
 def similarity_key(name):
     """Sort key that puts near-identical model names next to each other: case and
@@ -184,6 +202,11 @@ def main():
     ap.add_argument("--keep_incomplete", action="store_true",
                     help="still report results of runs that did not reach their required epochs "
                          "(by default they are left out of the table, CSV and markdown)")
+    ap.add_argument("--fill_new_run", action="store_true",
+                    help=f"fill the datasets a {NEW_RUN} row has no result for with its parent model's "
+                         f"results (shown dimmed / in italics), so its Avg covers every dataset")
+    ap.add_argument("--no_new_run", action="store_true",
+                    help=f"ignore every {NEW_RUN} folder: no {NEW_RUN} rows, only the original runs")
     # argparse silently keeps only the last of a repeated option (e.g. a 2nd --existing_dir
     # replaces the first list), so refuse repeats instead
     seen = set()
@@ -194,6 +217,8 @@ def main():
                 ap.error(f"{flag} given more than once; list all its values after a single {flag}")
             seen.add(flag)
     args = ap.parse_args()
+    if args.no_new_run and args.fill_new_run:
+        ap.error("--no_new_run and --fill_new_run cannot be used together")
     args.no_tag = not args.tag
     excluded = set()
     for name in args.exclude:
@@ -211,6 +236,8 @@ def main():
     def dir_excluded(path, rel):
         """True if folder `path` (`rel` = path relative to the searched log dir) matches --exclude_dir."""
         name = os.path.basename(path)
+        if args.no_new_run and name == NEW_RUN:
+            return True
         return any(fnmatch.fnmatchcase(name, p) or fnmatch.fnmatchcase(rel, p.rstrip("/"))
                    for p in args.exclude_dir) or \
             any(fnmatch.fnmatchcase(path, p) for p in exclude_abs)
@@ -276,8 +303,10 @@ def main():
             if is_eval:  # test-only log: check the matching training log instead, if there is one
                 max_epoch = parse_log(train_path)[2] if train_path else None
             if args.epochs and train_path and (max_epoch is None or max_epoch < need):
-                short_runs.append((name, ds, max_epoch, need, train_path))
-                if max_epoch is not None and not args.keep_incomplete:
+                parts = os.path.abspath(train_path).split(os.sep)
+                kept = any(repo in parts for repo in INCOMPLETE_OK.get(ds, []))
+                short_runs.append((name, ds, max_epoch, need, train_path, kept))
+                if max_epoch is not None and not args.keep_incomplete and not kept:
                     continue  # incomplete run: left out of the table (unverifiable ones are kept)
             if (name, ds) in table:
                 print(f"Warning: duplicate result for {name} / {ds}, keeping {path}",
@@ -290,10 +319,20 @@ def main():
     add_rows(collect(args.existing_dir, eval_only=False), table, refs)
     add_rows(collect(args.log_dir, args.eval_only), table, models)
     models = [m for m in models if m not in refs]  # a name used by an existing work stays a reference row
+    carried = set()  # (new_run row, dataset) cells copied from the parent model (--fill_new_run)
+    if args.fill_new_run:
+        for name in refs + models:
+            parent = parent_of(name)
+            if parent == name:
+                continue
+            for d in datasets:
+                if (name, d) not in table and (parent, d) in table:
+                    table[(name, d)] = table[(parent, d)]
+                    carried.add((name, d))
     if args.models:
-        def selected(name):
-            return any(fnmatch.fnmatchcase(name, p) for p in args.models)
-        all_names = refs + sorted(models, key=similarity_key)
+        def selected(name):  # a model's new_run row follows the model
+            return any(fnmatch.fnmatchcase(n, p) for p in args.models for n in {name, parent_of(name)})
+        all_names = refs + sorted(models, key=row_key)
         unmatched = [p for p in args.models if not any(fnmatch.fnmatchcase(n, p) for n in all_names)]
         if unmatched:
             print("Warning: --models matched nothing for: " + ", ".join(unmatched), file=sys.stderr)
@@ -303,7 +342,7 @@ def main():
             sys.exit("No models left after --models filter. Available: " + ", ".join(all_names))
         keep = set(refs) | set(models)
         table = {k: v for k, v in table.items() if k[0] in keep}
-    models.sort(key=similarity_key)  # similar names in adjacent rows (existing works keep their order)
+    models.sort(key=row_key)  # similar names in adjacent rows (existing works keep their order)
     refs_set = set(refs)
 
     # ---- SOTA reference row (first row; only metrics that are reported) ----
@@ -315,6 +354,9 @@ def main():
             table[(SOTA_ROW, d)] = (dict(zip(SOTA_METRICS, SOTA[d])), "T")
     last_ref = refs[-1] if refs and models else None  # separator goes after the reference rows
     models = refs + models
+    # display label: a new_run row sitting right under its model is shown as an indented sub-row
+    disp = {m: (f"  └ {NEW_RUN}" if parent_of(m) != m and i and models[i - 1] == parent_of(m) else m)
+            for i, m in enumerate(models)}
 
     def val(model, d, m):
         res = table.get((model, d), (None, None))[0]
@@ -391,7 +433,7 @@ def main():
         mw[-1] += tag_w
         mw = [w + mark_w for w in mw]
         mw = [max(w, args.col_width) for w in mw]  # widen to --col_width if requested
-        mod_w = max(len("Model"), *(len(m) for m in models))
+        mod_w = max(len("Model"), *(len(disp[m]) for m in models))
         sep = "│"                                 # between metrics (no padding, keeps table narrow)
         grp_w = sum(mw) + len(sep) * (len(METRICS) - 1)  # width of one dataset group
         grp_w = max(grp_w, *(len(d) for d in COLS))
@@ -415,8 +457,10 @@ def main():
                 t = PARTIAL if model in partial else ""
                 tw = mark_w
             plain = txt.rjust(mw[i] - tw) + t.ljust(tw)
-            if color and r:
-                c = ansi_minp[r] if m == "mINP" else ansi[r]
+            if color and (r or (model, d) in carried):
+                c = (ansi_minp[r] if m == "mINP" else ansi[r]) if r else ""
+                if (model, d) in carried:
+                    c += "\033[2m"  # dim: carried over from the parent model
                 plain = plain.replace(txt, f"{c}{txt}\033[0m", 1)
             return plain
 
@@ -430,7 +474,7 @@ def main():
             rule("━", "╋"),
         ]
         for model in models:
-            out.append(line(model.ljust(mod_w),
+            out.append(line(disp[model].ljust(mod_w),
                             [group([cell(model, d, i, m) for i, m in enumerate(METRICS)]).ljust(grp_w)
                              for d in COLS]))
             if model == last_ref:
@@ -445,6 +489,9 @@ def main():
         if partial:
             notes += ["", f"Avg = mean over datasets; {PARTIAL} = averaged over only the datasets "
                           f"the model has (not ranked)"]
+        if carried:
+            notes += ["", f"{NEW_RUN}: " + ("dimmed" if color else "some") +
+                      " values are carried over from the parent model (--fill_new_run)"]
         return "\n".join([legend, "", *out, *notes])
 
 
@@ -459,7 +506,7 @@ def main():
         lines = ["| " + " | ".join(header) + " |",
                  "|:--|" + "|".join(":-:" for _ in range(len(header) - 1)) + "|"]
         for model in models:
-            row = [model]
+            row = [disp[model].replace(" ", "&nbsp;")]
             for d in COLS:
                 res, tag = table.get((model, d), (None, None))
                 row.append(SEP)
@@ -473,7 +520,10 @@ def main():
                         txt += PARTIAL
                     if r:
                         c = {1: "red", 2: "magenta", "new": "blue"}[r] if m == "mINP" else colors[r]
-                        txt = f"$\\color{{{c}}}{{\\textbf{{{txt}}}}}$"
+                        body = f"\\textit{{{txt}}}" if (model, d) in carried else txt
+                        txt = f"$\\color{{{c}}}{{\\textbf{{{body}}}}}$"
+                    elif (model, d) in carried:
+                        txt = f"*{txt}*"
                     if i == len(METRICS) - 1 and tag != "T" and not args.no_tag and d != AVG:
                         txt += f" ({tag})"
                     row.append(txt)
@@ -487,6 +537,8 @@ def main():
                    "no tag = test-mode EVAL"] if args.tag else []),
             *(["", f"Avg = mean over datasets; {PARTIAL} = averaged over only the datasets "
                    f"the model has (not ranked)."] if partial else []),
+            *(["", f"*Italic* {NEW_RUN} values are carried over from the parent model."]
+              if carried else []),
         ])
 
     print(to_terminal(sys.stdout.isatty()))
@@ -497,21 +549,24 @@ def main():
     if csv_path:
         print(f"CSV written to {csv_path}")
     if args.models:
-        short_runs = [r for r in short_runs if any(fnmatch.fnmatchcase(r[0], p) for p in args.models)]
-    short_runs.sort(key=lambda r: (similarity_key(r[0]), r[1]))
+        short_runs = [r for r in short_runs if any(fnmatch.fnmatchcase(n, p) for p in args.models
+                                                   for n in {r[0], parent_of(r[0])})]
+    short_runs.sort(key=lambda r: (row_key(r[0]), r[1]))
     incomplete = [r for r in short_runs if r[2] is not None]
     unverified = [r for r in short_runs if r[2] is None]
     if incomplete:
-        action = "still shown (--keep_incomplete)" if args.keep_incomplete else "left out of the table"
+        action = ("still shown (--keep_incomplete)" if args.keep_incomplete
+                  else "left out of the table unless marked [kept]")
         print(f"\nWarning: {len(incomplete)} run(s) did not reach their required epochs "
               f"({args.epochs}; " + ", ".join(f"{p}: {n}" for p, n in EPOCH_EXCEPTIONS.items())
               + f"), {action}:", file=sys.stderr)
-        for name, ds, ep, need, path in incomplete:
-            print(f"  {name} / {ds}: {ep}/{need} epochs  ({path})", file=sys.stderr)
+        for name, ds, ep, need, path, kept in incomplete:
+            note = "  [kept]" if kept and not args.keep_incomplete else ""
+            print(f"  {name} / {ds}: {ep}/{need} epochs{note}  ({path})", file=sys.stderr)
     if unverified:
         print(f"\nWarning: {len(unverified)} run(s) have no training epochs in the log "
               f"(test-only run?), cannot verify, still shown:", file=sys.stderr)
-        for name, ds, ep, need, path in unverified:
+        for name, ds, ep, need, path, _ in unverified:
             print(f"  {name} / {ds}  ({path})", file=sys.stderr)
     if skipped:
         print("Skipped (unknown dataset or no results): " + ", ".join(skipped), file=sys.stderr)
@@ -523,41 +578,9 @@ if __name__ == "__main__":
 
 
 # cd ~/Animal-ReID/
-# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants 
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog --exclude_dir Not_needed
 # python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog --exclude_dir Not_needed
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog --exclude_dir Not_needed --fill_new_run 
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog --exclude_dir Not_needed --no_new_run
 
-
-
-# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants \
-#     --models Dinov3-L  \
-#     Dv3-Pts-No-CE_Smo-LoRA-MLP+Norm  \
-#     Dv3-Pts-No-CE_Smo-Crop-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-Sigma-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-Sigma-Crop-LoRA-MLP+Norm \
-#     \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop-LoRA-MLP+Norm
-    
-
-
-# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants \
-#     --models Dinov3-L \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop-LoRA-MLP+Norm
-    
-
-
-
-
-# python parse_results.py  --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog ELPephants \
-#     --models Dinov3-L  \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Crop-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-LoRA-MLP+Norm \
-#     Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-Crop-LoRA-MLP+Norm
-    
 

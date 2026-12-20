@@ -242,6 +242,20 @@ _C.TEST.TYPE = 'image_only'
 
 _C.TEST.MODE= None 
 _C.TEST.CONCAT_COLORS= None 
+# Part-based matching (DinoV3_Parts_LoRA only): distance = d(cls_q, cls_g) + PART_MATCH_WT * presence-weighted mean over
+# parts of d(part_q[p], part_g[p]) (eye to eye, mouth to mouth, ...). Each part is weighted by sigmoid(presence_q) *
+# sigmoid(presence_g) (x TRAIN.SELECT_PARTS mask); the weight sum is clamped to >= 1, as in the training feature fusion,
+# so the part term fades out when no part is visible in both images. False = the single fused feature (default).
+_C.TEST.PART_MATCH = False
+_C.TEST.PART_MATCH_WT = 1.0
+# Model selection of a part model (dinov3_l_parts) on Animal_Parts: score = (SELECT_PART_WT * mass on part +
+# SELECT_REID_WT * ReID metric) / (SELECT_PART_WT + SELECT_REID_WT), ReID = leave-one-out retrieval of the fused feature
+# (cls + gated part tokens) on the Animal_Parts test split, metric SELECT_REID_METRIC ('mAP' or 'rank1'). Normalised by
+# the weight sum (same ranking as the plain weighted sum) so the score stays in [0, 1] for the early-stop drop rule.
+# SELECT_REID_WT 0 = part localisation only (the selection of the earlier part runs).
+_C.TEST.SELECT_PART_WT = 1.0
+_C.TEST.SELECT_REID_WT = 0.5
+_C.TEST.SELECT_REID_METRIC = 'mAP'
 # ---------------------------------------------------------------------------- #
 # Misc options
 # ---------------------------------------------------------------------------- #
@@ -265,6 +279,12 @@ _C.MODEL.LORA_DROPOUT = 0.0
 _C.MODEL.LORA_MLP = False
 # LoRA: also train every LayerNorm (block norm1 / norm2 too, not only the final norm / fc_norm)
 _C.MODEL.LORA_TRAIN_NORMS = False
+# dinov3_l_parts part pretraining (Animal_Parts, train_w_parts) without overwriting the DINOv3 features: the backbone
+# weights stay frozen; trained are LoRA on attention qkv / proj AND the MLP fc1 / fc2 (LORA_RANK / LORA_ALPHA), every
+# LayerNorm, cls / register tokens, the part tokens, part presence classifiers, part scores and the head
+# (= LoRA+MLP+Norm + the part parameters). Pass it to the stage-1 EVAL too (the checkpoint has LoRA weights); the ReID
+# fine-tuning (MODEL.LORA) must use the same LORA_RANK with LORA_MLP True to load them.
+_C.MODEL.PARTS_PEFT = False
 
 
 _C.DATA.PARTS = ["Eyes", "Mouth", "Ear", "Tail", "Legs", "Wings"]

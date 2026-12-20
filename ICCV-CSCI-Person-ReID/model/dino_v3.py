@@ -465,8 +465,11 @@ class DinoV3_Parts(DinoV3):
             explicit = i >= n_blocks - self.top_k_atten
             blk.return_atten = blk.attn.return_atten = explicit
 
-        self.parts_score(parts_score_lr) 
+        self.parts_score(parts_score_lr)
         self.parts_no_cls = bool(parts_no_cls)
+        # eval only: True -> forward returns the fused ReID feature (as in training) instead of the part attention;
+        # set by processor.eval_animals.test_parts_and_reid for the ReID half of the Animal_Parts model selection
+        self.eval_reid = False
 
     def attention_mask(self, N, device):
         if not self.parts_no_cls:
@@ -525,7 +528,7 @@ class DinoV3_Parts(DinoV3):
         else:
             feat = self.forward_head(x, pre_logits=True)
         
-        if not self.training:
+        if not self.training and not self.eval_reid:
             return Parts_log_attention.exp(), presence_logits                            # attention probabilities
         # train: log attention, so the part losses keep a gradient where the softmax underflows to 0
         # Parts_score returned through forward (clone: in the graph) so DDP (find_unused_parameters=True) sees it as used
@@ -534,6 +537,8 @@ class DinoV3_Parts(DinoV3):
         # dilute the present ones; clamp(min=1) lets the part term fade out when (almost) no part is present
         gate = presence_logits.detach().float().sigmoid().unsqueeze(-1)             # B, P, 1
         feat = feat + (parts * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+        if not self.training:      # eval_reid: the ReID feature the triplet loss is trained on
+            return feat
         return self.head(feat), feat, parts, Parts_log_attention, self.Parts_score.clone(), presence_logits
 
 
@@ -564,9 +569,19 @@ class DinoV3_Parts_NMS(DinoV3_Parts):
 
 
 class DinoV3_Parts_LoRA(DinoV3_Parts):
-    TRAINABLE = ('head.', 'norm.', 'fc_norm.', 'cls_token', 'reg_token')   # name prefixes trained besides LoRA
+    """DinoV3_Parts with frozen DINOv3 weights: only LoRA (attention qkv / proj, + MLP fc1 / fc2 with lora_mlp),
+    the TRAINABLE prefixes and (train_norms) every LayerNorm are trained.
 
-    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, specific_parts=None, train_norms=False, **kwargs):
+    train_parts=False (ReID fine-tuning, MODEL.LORA): part tokens / presence classifiers / part scores frozen, forward
+        returns the ReID output (cls + gated part features) only.
+    train_parts=True (MODEL.PARTS_PEFT, parameter-efficient part pretraining on Animal_Parts with train_w_parts):
+        part tokens, presence classifiers and part scores trained too, forward is DinoV3_Parts.forward (part outputs
+        in train, part attention in eval). The checkpoint (incl. lora_A / lora_B) loads into the ReID fine-tuning
+        model as long as LORA_RANK and LORA_MLP match."""
+    TRAINABLE = ('head.', 'norm.', 'fc_norm.', 'cls_token', 'reg_token')   # name prefixes trained besides LoRA
+    PART_PARAMS = ('Parts',)   # Parts, Parts_score, Parts_presence.*
+
+    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, specific_parts=None, train_norms=False, train_parts=False, **kwargs):
         # DinoV3_Parts sets new_params=['Parts']; extended below so 'lora' keys may be missing from the hub checkpoint
         super().__init__(qkv_bias=qkv_bias, **kwargs)
         
@@ -580,12 +595,16 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
         self.register_buffer('valid', valid, persistent=False)
 
         self.new_params = list(self.new_params or []) + ['lora']
-        self.reid_output = True
+        self.reid_output = not train_parts
+        # TEST.PART_MATCH: eval returns [cls feat | part feats | part gates] packed (see forward) for part-to-part matching
+        cfg = kwargs.get('config')
+        self.part_match = bool(cfg is not None and cfg.TEST.PART_MATCH)
         from model.utils.lora import MergedLinear, Linear
         lora = dict(r=lora_rank, lora_alpha=lora_alpha, lora_dropout=lora_dropout, merge_weights=False)
 
+        trainable = self.TRAINABLE + (self.PART_PARAMS if train_parts else ())
         for name, param in self.named_parameters():
-            param.requires_grad = name.startswith(self.TRAINABLE)
+            param.requires_grad = name.startswith(trainable)
         if train_norms:   # every LayerNorm (incl. block norm1 / norm2), on top of the TRAINABLE prefixes
             for m in self.modules():
                 if isinstance(m, nn.LayerNorm):
@@ -615,6 +634,10 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
             feat = self.forward_spatial_head(x, pre_logits=True)
         else:
             feat = self.forward_head(x, pre_logits=True)
+        if self.part_match and not self.training:
+            # one flat B x (D + P*D + P) tensor, so the evaluator's update / all_gather / padding trim work unchanged;
+            # unpacked by Datasets/metrics.unpack_part_feats
+            return torch.cat([feat.float(), parts.float().flatten(1), gate.squeeze(-1)], dim=1)
         feat = feat + (parts * gate).sum(1) / gate.sum(1).clamp(min=1.0)
         if not self.training:
             return feat
@@ -691,7 +714,13 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
     parts_nms_mode = kwargs['config'].MODEL.PARTS_NMS 
     parts_no_cls = kwargs['config'].MODEL.PARTS_NO_CLS
 
-    
+    # MODEL.PARTS_PEFT: parameter-efficient part pretraining = LoRA (attention + MLP) + every LayerNorm + cls / register
+    # + part tokens / presence / scores + head trained, DINOv3 weights frozen (DinoV3_Parts_LoRA, train_parts=True)
+    parts_peft = bool(kwargs['config'].MODEL.PARTS_PEFT)
+    lora_mlp = kwargs['config'].MODEL.LORA_MLP or parts_peft
+    train_norms = kwargs['config'].MODEL.LORA_TRAIN_NORMS or parts_peft
+    if parts_peft:
+        kwargs['use_loRA'] = True
 
     kwargs.setdefault('global_pool', 'token')
 
@@ -700,8 +729,9 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
                           by_parts=True, Parts=Parts, top_k_atten=top_k_atten, 
                           parts_score_lr=parts_score_lr,
                           lora_rank=kwargs['config'].MODEL.LORA_RANK, lora_alpha=kwargs['config'].MODEL.LORA_ALPHA,
-                          lora_dropout=kwargs['config'].MODEL.LORA_DROPOUT, lora_mlp=kwargs['config'].MODEL.LORA_MLP,
-                          specific_parts=kwargs['config'].TRAIN.SELECT_PARTS, train_norms=kwargs['config'].MODEL.LORA_TRAIN_NORMS,
+                          lora_dropout=kwargs['config'].MODEL.LORA_DROPOUT, lora_mlp=lora_mlp,
+                          specific_parts=kwargs['config'].TRAIN.SELECT_PARTS, train_norms=train_norms,
+                          train_parts=parts_peft,
                           parts_nms_mode=parts_nms_mode, parts_no_cls=parts_no_cls,
 
                           **kwargs)

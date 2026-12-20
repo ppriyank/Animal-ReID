@@ -287,3 +287,33 @@ def test_key_points_animals(cfg, model, val_loader, logger, device, epoch=None, 
 
 
 
+
+
+def test_parts_and_reid(cfg, model, val_loader, logger, device, epoch=None, rank_writer=None, mAP_writer=None, dump=None, evaluator=None):
+    """Model selection of a part model on Animal_Parts: part localisation AND ReID.
+    score = (TEST.SELECT_PART_WT * mass on part + TEST.SELECT_REID_WT * ReID) / (sum of the weights), ReID = the
+    TEST.SELECT_REID_METRIC ('mAP' / 'rank1') of leave-one-out retrieval with the fused feature (cls + gated part
+    tokens, DinoV3_Parts.eval_reid) on the same test split. Returns (score, ReID mAP) in the places evaluate_fn
+    expects (rank1, mAP): eval_step selects / early-stops on the score. NaN if either half is undefined."""
+    logger = logging.getLogger('EVA-attribure')
+    mass, pointing = test_key_points_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer,
+                                             dump=dump, evaluator=evaluator)
+    net = model.module if hasattr(model, 'module') else model
+    net.eval_reid = True
+    try:
+        rank1, mAP, _ = test_animals(cfg, model, val_loader, logger, device, epoch, evaluator=evaluator)
+    finally:
+        net.eval_reid = False
+    metric = str(cfg.TEST.SELECT_REID_METRIC).lower()
+    assert metric in ("map", "rank1"), f"TEST.SELECT_REID_METRIC must be 'mAP' or 'rank1', got {cfg.TEST.SELECT_REID_METRIC}"
+    reid = mAP if metric == "map" else rank1
+    w_part, w_reid = float(cfg.TEST.SELECT_PART_WT), float(cfg.TEST.SELECT_REID_WT)
+    score = (w_part * mass + w_reid * float(reid)) / (w_part + w_reid)
+    logger.info("Validation Results - Epoch: {} | model selection score {:.1%} = ({:g} x mass on part {:.1%} + "
+                "{:g} x ReID {} {:.1%}) / {:g}  [pointing {:.1%}, ReID rank1 {:.1%}, mAP {:.1%}]".format(
+                    epoch, score, w_part, mass, w_reid, cfg.TEST.SELECT_REID_METRIC, float(reid), w_part + w_reid,
+                    pointing, float(rank1), float(mAP)))
+    if rank_writer:
+        rank_writer.add_scalar('selection_score', score, epoch)
+        mAP_writer.add_scalar('reid_mAP', float(mAP), epoch)
+    return score, float(mAP)
