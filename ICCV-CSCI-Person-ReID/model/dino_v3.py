@@ -536,7 +536,8 @@ class DinoV3_Parts(DinoV3):
         # presence-weighted mean over parts: divide by the total gate, not P, so absent parts (gate ~0) do not
         # dilute the present ones; clamp(min=1) lets the part term fade out when (almost) no part is present
         gate = presence_logits.detach().float().sigmoid().unsqueeze(-1)             # B, P, 1
-        feat = feat + (parts * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+        # unit-norm cls + presence-weighted mean of the unit-norm parts (cls and parts on the same scale)
+        feat = F.normalize(feat, dim=-1) + (F.normalize(parts, dim=-1) * gate).sum(1) / gate.sum(1).clamp(min=1.0)
         if not self.training:      # eval_reid: the ReID feature the triplet loss is trained on
             return feat
         return self.head(feat), feat, parts, Parts_log_attention, self.Parts_score.clone(), presence_logits
@@ -638,7 +639,8 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
             # one flat B x (D + P*D + P) tensor, so the evaluator's update / all_gather / padding trim work unchanged;
             # unpacked by Datasets/metrics.unpack_part_feats
             return torch.cat([feat.float(), parts.float().flatten(1), gate.squeeze(-1)], dim=1)
-        feat = feat + (parts * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+        # unit-norm cls + presence-weighted mean of the unit-norm parts (cls and parts on the same scale)
+        feat = F.normalize(feat, dim=-1) + (F.normalize(parts, dim=-1) * gate).sum(1) / gate.sum(1).clamp(min=1.0)
         if not self.training:
             return feat
         return self.head(feat), feat

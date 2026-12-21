@@ -117,6 +117,7 @@ def evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, 
             rank1, mAP = test_key_points_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump, no_eval=no_eval)
         else:
             rank1, mAP, mINP = test_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)
+            rank1 = float(mINP)
     if 'mevid' in cfg.DATA.DATASET: 
         if dist.get_rank() == 0:
             st = "\n"
@@ -223,7 +224,7 @@ def eval_step(cfg, model, val_loader, evaluator_diff, evaluator_same, val_loader
         dist.barrier()
         sys.exit()
 
-    is_best = rank1 > best_rank1
+    is_best = rank1 >= best_rank1
     if is_best:
         best_rank1 = rank1
         best_map = mAP
