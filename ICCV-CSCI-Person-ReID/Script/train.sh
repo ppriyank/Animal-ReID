@@ -1,12 +1,12 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_190
+#SBATCH --job-name=M_195
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
-#SBATCH -C gmem16 --gres=gpu:2 --mem-per-cpu=6G 
+#SBATCH -C gmem32 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
-#SBATCH -p gpu --qos=day
+#####SBATCH -p gpu --qos=day
 
 #####SBATCH -c8
 ####SBATCH -C gmemT48 --gres=gpu:turing:2
@@ -302,8 +302,8 @@ NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-PEFT
 # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA $PEFT"
 # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $PEFT"
 # REID_VIZ $NAME "$PEFT"
-TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True MODEL.LORA_MERGE_INIT True" "MLP+Norm-Merge"
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
+# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True MODEL.LORA_MERGE_INIT True" "MLP+Norm-Merge"
 
 
 # ######### No CE + No Smooth 
@@ -341,7 +341,6 @@ NAME=Dv3-Pts-No-CE_Smo-Sigma-PEFT
 # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $PEFT"
 # REID_VIZ $NAME "$PEFT"
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# stage 2 with the stage-1 LoRA merged into the frozen weights and a fresh LoRA (MODEL.LORA_MERGE_INIT, training only)
 # TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True MODEL.LORA_MERGE_INIT True" "MLP+Norm-Merge"
 
 

@@ -421,19 +421,18 @@ class DinoV3_LoRA(DinoV3):
 # All parts cross entropy verall 
 # cros sanimal parts similarity 
 class DinoV3_Parts(DinoV3):
-    """DINOv3 + one learnable token per body part.
-    # [cls, reg x R, part x P, patches]
-    # part attentino is averaged across  `top_k_atten` blocks
+    """DINOv3 + one learnable token per body part: tokens [cls, reg x R, part x P, patches].
 
+    Part attention (part_attention): part token -> patch attention, mean over heads and the last `top_k_atten` blocks.
     Parts_score (P,): learnable logit per part; sigmoid(Parts_score) is trained (loss.custom_loss.Part_Score_Loss)
-    towards the part's mass on part, and part_score_weights turns it into the per-part weight of every part
-    loss (well localised -> high score -> low weight).
-
+        towards the part's mass on part, and part_score_weights turns it into the per-part weight of every part
+        loss (well localised -> high score -> low weight). Updated by its own Adam (part_score_optimizer).
     Parts_presence: one binary classifier per part on its part token, logit of "part present in the image"
-    (trained with BCE against heatmap_exists = meta['part_mask'], masked by meta['presence_mask']).
+        (trained with BCE against heatmap_exists = meta['part_mask'], masked by meta['presence_mask']).
+    ReID feature (fuse_parts): unit-norm cls + presence-gated mean of the unit-norm part features.
 
     train: (cls_score, feat, part_feats, part_log_atten, part_score, part_presence_logits)
-    eval: part_atten (= exp(part_log_atten))
+    eval: (part_atten = exp(part_log_atten), part_presence_logits); the ReID feature with eval_reid
 
     parts_no_cls (MODEL.PARTS_NO_CLS): masked self-attention (every block), each part token attends like a cls
     token to itself and the patches only: not to cls, registers or the other part tokens. cls / registers /
@@ -441,29 +440,22 @@ class DinoV3_Parts(DinoV3):
     Part_Drain_Loss now only penalises a part that attends mostly to itself.
     """
     def __init__(self, Parts=None, top_k_atten=1, parts_score_lr=1e-2, parts_no_cls=None, **kwargs):
-        
         assert Parts, "DinoV3_Parts needs the list of part names (cfg.DATA.PARTS)"
-        Parts = list(dict.fromkeys(Parts))  # drop duplicates, keep order: same as ImageDataset_Parts
-        self.num_parts = len(Parts)
+        part_names = list(dict.fromkeys(Parts))  # drop duplicates, keep order: same as ImageDataset_Parts
+        super().__init__(new_params=['Parts'], return_atten=True, num_head_tokens=len(part_names), **kwargs)
 
-        super().__init__(new_params=['Parts'], return_atten=True, 
-        num_head_tokens= self.num_parts, **kwargs)
-        
-        self.part_names = list(Parts)
-        self.top_k_atten = max(1, min(top_k_atten, len(self.blocks)))
-        # base already counts the part tokens in num_prefix_tokens (1 + reg + num_head_tokens)
+        self.part_names = part_names
+        self.num_parts = len(part_names)
         self.part_start = self.num_prefix_tokens - self.num_parts   # index of the first part token
         self.Parts = nn.Parameter(torch.zeros(1, self.num_parts, self.embed_dim))
         trunc_normal_(self.Parts, std=.02)
-        # 0 logits = score 0.5 = equal weights at the start
-        self.Parts_score = nn.Parameter(torch.zeros(self.num_parts))
-        # per-part binary presence classifier: part p's token -> 1 logit (part present / absent)
+        self.Parts_score = nn.Parameter(torch.zeros(self.num_parts))   # 0 logits = score 0.5 = equal weights
         self.Parts_presence = nn.ModuleList([nn.Linear(self.embed_dim, 1) for _ in range(self.num_parts)])
 
-        n_blocks = len(self.blocks)
+        # only the last top_k_atten blocks return their (prefix-row) attention
+        self.top_k_atten = max(1, min(top_k_atten, len(self.blocks)))
         for i, blk in enumerate(self.blocks):
-            explicit = i >= n_blocks - self.top_k_atten
-            blk.return_atten = blk.attn.return_atten = explicit
+            blk.return_atten = blk.attn.return_atten = i >= len(self.blocks) - self.top_k_atten
 
         self.parts_score(parts_score_lr)
         self.parts_no_cls = bool(parts_no_cls)
@@ -506,57 +498,60 @@ class DinoV3_Parts(DinoV3):
         L = torch.logsumexp(L.float(), dim=0) - math.log(L.shape[0])  # B, P, HW: log mean over blocks
         return rearrange(L, "B P (H W) -> B P H W", H=H, W=W)
 
-    def forward_part_heads(self, x, pre_logits: bool = False):
-        ps, npt = self.part_start, self.num_prefix_tokens
-        parts = x[:, ps:npt]
-        parts = self.fc_norm(parts)
-        parts = self.head_drop(parts)
-        return parts 
+    def forward_part_heads(self, x):
+        """Part features B x P x D: the part tokens, through the same fc_norm / head_drop as the cls feature."""
+        return self.head_drop(self.fc_norm(x[:, self.part_start:self.num_prefix_tokens]))
 
     def part_presence(self, parts):
         """parts: B x P x D part features -> B x P presence logits (one independent classifier per part)."""
         return torch.cat([clf(parts[:, p]) for p, clf in enumerate(self.Parts_presence)], dim=1)
 
+    def reid_feat(self, x):
+        """Global (pre-logits) feature of the backbone output, as in DinoV3.forward."""
+        return self.forward_spatial_head(x, pre_logits=True) if self.spatial_avg else self.forward_head(x, pre_logits=True)
+
+    @staticmethod
+    def part_gate(presence_logits, valid=None):
+        """B x P x 1 fusion weights: detached presence probabilities, x the (P,) mask of the allowed parts."""
+        gate = presence_logits.detach().float().sigmoid()
+        if valid is not None:
+            gate = gate * valid
+        return gate.unsqueeze(-1)
+
+    @staticmethod
+    def fuse_parts(feat, parts, gate):
+        """ReID feature: unit-norm cls + presence-weighted mean of the unit-norm parts (same scale). Divided by the
+        total gate, not P, so absent parts (gate ~0) do not dilute the present ones; clamp(min=1) lets the part
+        term fade out when (almost) no part is present."""
+        return F.normalize(feat, dim=-1) + (F.normalize(parts, dim=-1) * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+
     def forward(self, x, cloth_id=None):
         x, Atten = self.forward_features(x, cloth_id)
         Parts_log_attention = self.part_attention(Atten)               # B, P, H, W (log)
-
         parts = self.forward_part_heads(x)
         presence_logits = self.part_presence(parts)                     # B, P
-        if self.spatial_avg:
-            feat = self.forward_spatial_head(x, pre_logits=True)
-        else:
-            feat = self.forward_head(x, pre_logits=True)
-        
-        if not self.training and not self.eval_reid:
-            return Parts_log_attention.exp(), presence_logits                            # attention probabilities
-        # train: log attention, so the part losses keep a gradient where the softmax underflows to 0
-        # Parts_score returned through forward (clone: in the graph) so DDP (find_unused_parameters=True) sees it as used
+        feat = self.reid_feat(x)
 
-        # presence-weighted mean over parts: divide by the total gate, not P, so absent parts (gate ~0) do not
-        # dilute the present ones; clamp(min=1) lets the part term fade out when (almost) no part is present
-        gate = presence_logits.detach().float().sigmoid().unsqueeze(-1)             # B, P, 1
-        # unit-norm cls + presence-weighted mean of the unit-norm parts (cls and parts on the same scale)
-        feat = F.normalize(feat, dim=-1) + (F.normalize(parts, dim=-1) * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+        if not self.training and not self.eval_reid:
+            return Parts_log_attention.exp(), presence_logits           # attention probabilities
+        feat = self.fuse_parts(feat, parts, self.part_gate(presence_logits))
         if not self.training:      # eval_reid: the ReID feature the triplet loss is trained on
             return feat
+        # train: log attention, so the part losses keep a gradient where the softmax underflows to 0;
+        # Parts_score returned through forward (clone: in the graph) so DDP (find_unused_parameters=True) sees it as used
         return self.head(feat), feat, parts, Parts_log_attention, self.Parts_score.clone(), presence_logits
-
-
 
 
 class DinoV3_Parts_NMS(DinoV3_Parts):
     """DinoV3_Parts with non-maximum suppression across parts on the part -> patch attention maps.
 
-    Each spatial patch is kept only in the heatmap of the part that attends to it the most: for patch (h, w),
-    part p keeps its value iff atten[p, h, w] >= atten[q, h, w] for every other part q (ties -> lowest part
-    index, so every patch has exactly one owner). On every other part the patch is set to NMS_LOG_FLOOR
-    (log space, exp -> 0). The maps are compared in log space after the block mean, which gives the same
-    argmax as comparing the probabilities.
+    Each patch is kept only in the map of the part that attends to it the most (argmax over parts, ties -> lowest
+    part index, so every patch has exactly one owner); on every other part it is set to NMS_LOG_FLOOR (log space,
+    exp -> 0). Compared in log space after the block mean: same argmax as on the probabilities.
 
-    The owner mask is computed without gradient: a part gets no gradient on the patches it lost, so the
-    losses on its map only move the patches it owns. NMS_LOG_FLOOR equals loss.custom_loss._LOG_FLOOR, so
-    the floor stays finite (no inf / NaN in the losses or in their backward).
+    The owner mask has no gradient: a part gets no gradient on the patches it lost, so the losses on its map only
+    move the patches it owns. NMS_LOG_FLOOR equals loss.custom_loss._LOG_FLOOR, so the floor stays finite
+    (no inf / NaN in the losses or in their backward).
     """
     NMS_LOG_FLOOR = -1e4
 
@@ -568,25 +563,29 @@ class DinoV3_Parts_NMS(DinoV3_Parts):
         return torch.where(keep, L, torch.full_like(L, self.NMS_LOG_FLOOR))
 
 
-
 class DinoV3_Parts_LoRA(DinoV3_Parts):
     """DinoV3_Parts with frozen DINOv3 weights: only LoRA (attention qkv / proj, + MLP fc1 / fc2 with lora_mlp),
-    the TRAINABLE prefixes and (train_norms) every LayerNorm are trained.
+    the TRAINABLE prefixes (as DinoV3_LoRA) and (train_norms) every LayerNorm are trained.
 
     train_parts=False (ReID fine-tuning, MODEL.LORA): part tokens / presence classifiers / part scores frozen, forward
-        returns the ReID output (cls + gated part features) only.
+        returns the ReID output only (fused feature over the specific_parts = TRAIN.SELECT_PARTS, all if None).
+        TEST.PART_MATCH: eval returns [cls feat | part feats | part gates] packed, for part-to-part matching.
     train_parts=True (MODEL.PARTS_PEFT, parameter-efficient part pretraining on Animal_Parts with train_w_parts):
-        part tokens, presence classifiers and part scores trained too, forward is DinoV3_Parts.forward (part outputs
-        in train, part attention in eval). The checkpoint (incl. lora_A / lora_B) loads into the ReID fine-tuning
-        model as long as LORA_RANK and LORA_MLP match."""
-    TRAINABLE = ('head.', 'norm.', 'fc_norm.', 'cls_token', 'reg_token')   # name prefixes trained besides LoRA
-    PART_PARAMS = ('Parts',)   # Parts, Parts_score, Parts_presence.*
+        part tokens, presence classifiers and part scores trained too, forward is DinoV3_Parts.forward.
+        The checkpoint (incl. lora_A / lora_B) loads into the ReID fine-tuning model as long as LORA_RANK and
+        LORA_MLP match."""
+    TRAINABLE = DinoV3_LoRA.TRAINABLE   # name prefixes trained besides LoRA
+    PART_PARAMS = ('Parts',)            # Parts, Parts_score, Parts_presence.*
 
-    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, specific_parts=None, train_norms=False, train_parts=False, **kwargs):
-        # DinoV3_Parts sets new_params=['Parts']; extended below so 'lora' keys may be missing from the hub checkpoint
+    def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, specific_parts=None,
+                 train_norms=False, train_parts=False, **kwargs):
         super().__init__(qkv_bias=qkv_bias, **kwargs)
-        
-        # per-part mask (P,) of the parts kept in the ReID feature; a buffer so .cuda() / DDP move it with the model,
+        self.new_params = list(self.new_params or []) + ['lora']   # lora keys are not in the hub checkpoint
+        self.reid_output = not train_parts
+        cfg = kwargs.get('config')
+        self.part_match = bool(cfg is not None and cfg.TEST.PART_MATCH)
+
+        # (P,) mask of the parts kept in the ReID feature; a buffer so .cuda() / DDP move it with the model,
         # non-persistent so checkpoints (base parts weights, saved LoRA weights) load without a missing / unexpected key
         valid = None
         if specific_parts:
@@ -595,23 +594,17 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
             valid = torch.tensor([float(e in specific_parts) for e in self.part_names])
         self.register_buffer('valid', valid, persistent=False)
 
-        self.new_params = list(self.new_params or []) + ['lora']
-        self.reid_output = not train_parts
-        # TEST.PART_MATCH: eval returns [cls feat | part feats | part gates] packed (see forward) for part-to-part matching
-        cfg = kwargs.get('config')
-        self.part_match = bool(cfg is not None and cfg.TEST.PART_MATCH)
-        from model.utils.lora import MergedLinear, Linear
-        lora = dict(r=lora_rank, lora_alpha=lora_alpha, lora_dropout=lora_dropout, merge_weights=False)
-
         trainable = self.TRAINABLE + (self.PART_PARAMS if train_parts else ())
         for name, param in self.named_parameters():
             param.requires_grad = name.startswith(trainable)
-        if train_norms:   # every LayerNorm (incl. block norm1 / norm2), on top of the TRAINABLE prefixes
+        if train_norms:   # every LayerNorm (incl. block norm1 / norm2), on top of the trainable prefixes
             for m in self.modules():
                 if isinstance(m, nn.LayerNorm):
                     m.requires_grad_(True)
 
-        # LoRA layers freeze their own weight / bias: only lora_A / lora_B train
+        # same adapters as DinoV3_LoRA; LoRA layers freeze their own weight / bias: only lora_A / lora_B train
+        from model.utils.lora import MergedLinear, Linear
+        lora = dict(r=lora_rank, lora_alpha=lora_alpha, lora_dropout=lora_dropout, merge_weights=False)
         for blk in self.blocks:
             blk.attn.qkv = MergedLinear(self.embed_dim, self.embed_dim * 3, enable_lora=[True, True, True],
                                         bias=False, **lora)
@@ -627,20 +620,13 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
             return super().forward(x, cloth_id)
         x, _ = self.forward_features(x, cloth_id)
         parts = self.forward_part_heads(x)
-        gate = self.part_presence(parts).detach().float().sigmoid().unsqueeze(-1)   # B, P, 1
-        if self.valid is not None:
-            gate = gate * self.valid.unsqueeze(0).unsqueeze(-1)
-            
-        if self.spatial_avg:
-            feat = self.forward_spatial_head(x, pre_logits=True)
-        else:
-            feat = self.forward_head(x, pre_logits=True)
+        gate = self.part_gate(self.part_presence(parts), self.valid)   # B, P, 1
+        feat = self.reid_feat(x)
         if self.part_match and not self.training:
             # one flat B x (D + P*D + P) tensor, so the evaluator's update / all_gather / padding trim work unchanged;
             # unpacked by Datasets/metrics.unpack_part_feats
             return torch.cat([feat.float(), parts.float().flatten(1), gate.squeeze(-1)], dim=1)
-        # unit-norm cls + presence-weighted mean of the unit-norm parts (cls and parts on the same scale)
-        feat = F.normalize(feat, dim=-1) + (F.normalize(parts, dim=-1) * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+        feat = self.fuse_parts(feat, parts, gate)
         if not self.training:
             return feat
         return self.head(feat), feat
