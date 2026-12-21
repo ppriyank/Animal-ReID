@@ -7,6 +7,47 @@ from einops import rearrange, repeat
 from typing import List
 
 
+def merge_lora_state_dict(state_dict, lora_alpha):
+    """Fold the LoRA adapters of a checkpoint into its frozen weights and drop the adapters:
+        W' = W + (lora_alpha / r) * dW,   dW = B @ A  (Linear)
+                                          dW = [B_i @ A_i for q, k, v] stacked on rows  (MergedLinear, fused qkv)
+    r is read from the checkpoint (lora_B.shape[1]), so the model that loads the result may use another LoRA rank.
+    lora_alpha must be the alpha the checkpoint was trained with (its scaling is not stored in the state dict).
+    Returns (new state dict without lora_A / lora_B keys, number of merged layers). Loading the result into a LoRA
+    model leaves that model's own LoRA at its init (B = 0): the same function as the checkpoint, with a fresh adapter."""
+    out = {k: v for k, v in state_dict.items() if not k.endswith(('.lora_A', '.lora_B'))}
+    n = 0
+    for k, A in state_dict.items():
+        if not k.endswith('.lora_A'):
+            continue
+        base = k[:-len('.lora_A')]
+        B, W = state_dict[base + '.lora_B'], state_dict[base + '.weight']
+        r = B.shape[1]
+        groups = A.shape[0] // r                        # 3 for the fused qkv (enable_lora=[True]*3), else 1
+        A32, B32 = A.float(), B.float()
+        dW = torch.cat([B32.chunk(groups, 0)[i] @ A32.chunk(groups, 0)[i] for i in range(groups)], 0)
+        assert dW.shape == W.shape, f"{base}: LoRA update {tuple(dW.shape)} != weight {tuple(W.shape)}"
+        out[base + '.weight'] = (W.float() + (lora_alpha / r) * dW).to(W.dtype)
+        n += 1
+    return out, n
+
+
+def load_param_merged(model, trained_path, lora_alpha, load_head=True):
+    """model.load_param for a LoRA model, with the checkpoint's LoRA merged first (merge_lora_state_dict).
+    Same copy rules as the backbone's load_param ('module.' stripped, model.ignore_list skipped, 'head' keys skipped
+    when load_head is False); the model's own lora_A / lora_B are not in the merged dict, so they keep their init."""
+    sd, n = merge_lora_state_dict(torch.load(trained_path, map_location='cpu'), lora_alpha)
+    own = model.state_dict()
+    ignore = set(getattr(model, 'ignore_list', []) or [])
+    for k, v in sd.items():
+        key = k.replace('module.', '')
+        if key in ignore or ('head' in k and not load_head):
+            continue
+        own[key].copy_(v)
+    print(f'Loading pretrained model from {trained_path} with {n} LoRA layers merged into the frozen weights '
+          f'(alpha {lora_alpha}); the LoRA adapters start fresh')
+
+
 class LoRALayer():
     def __init__(
             self,

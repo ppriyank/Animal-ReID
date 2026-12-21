@@ -137,7 +137,14 @@ def setup_model(cfg, args, logger, dataset, ):
     if args.resume:
         logger.info(f"\n *** Resuming From : {cfg.TEST.WEIGHT} ***  \n ")
         load_head = (not args.no_head)
-        model.load_param(cfg.TEST.WEIGHT, load_head=load_head)
+        if cfg.MODEL.LORA_MERGE_INIT and not args.eval:
+            # stage 2: fold the checkpoint's LoRA into the frozen weights, train a fresh LoRA on top
+            alpha = cfg.MODEL.LORA_MERGE_ALPHA or cfg.MODEL.LORA_ALPHA
+            logger.info(f" *** MODEL.LORA_MERGE_INIT: merging the LoRA of {cfg.TEST.WEIGHT} (alpha {alpha}) *** ")
+            from model.utils.lora import load_param_merged
+            load_param_merged(model, cfg.TEST.WEIGHT, alpha, load_head=load_head)
+        else:
+            model.load_param(cfg.TEST.WEIGHT, load_head=load_head)
     loss_func, center_criterion = make_loss(cfg, num_classes=dataset.num_train_pids)
 
     optimizer, optimizer_center = make_optimizer(cfg, model, center_criterion)

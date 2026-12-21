@@ -279,6 +279,13 @@ _C.MODEL.LORA_DROPOUT = 0.0
 _C.MODEL.LORA_MLP = False
 # LoRA: also train every LayerNorm (block norm1 / norm2 too, not only the final norm / fc_norm)
 _C.MODEL.LORA_TRAIN_NORMS = False
+# Stage-2 init from a LoRA checkpoint (train.py --resume, TEST.WEIGHT): True = merge the checkpoint's LoRA into its
+# frozen weights (W + alpha / r * B @ A) before loading, so stage 2 starts from the same function with a FRESH LoRA
+# (B = 0) instead of continuing the stage-1 adapter. LayerNorms, cls / register / part tokens are loaded as they are.
+# Training only (ignored with --eval: a trained stage-2 checkpoint is loaded as is). LORA_MERGE_ALPHA: the LORA_ALPHA
+# the checkpoint was trained with (0 = MODEL.LORA_ALPHA); r is read from the checkpoint, so LORA_RANK may differ.
+_C.MODEL.LORA_MERGE_INIT = False
+_C.MODEL.LORA_MERGE_ALPHA = 0.0
 # dinov3_l_parts part pretraining (Animal_Parts, train_w_parts) without overwriting the DINOv3 features: the backbone
 # weights stay frozen; trained are LoRA on attention qkv / proj AND the MLP fc1 / fc2 (LORA_RANK / LORA_ALPHA), every
 # LayerNorm, cls / register tokens, the part tokens, part presence classifiers, part scores and the head
