@@ -21,7 +21,7 @@ from timm.layers import Mlp, SwiGLU, DropPath, trunc_normal_, resample_abs_pos_e
 from timm.models.registry import register_model
 from model.utils import pooling
 
-
+from tools.utils import save_tensor_as_image, overlay_heatmap, normalize
 
 __all__ = ['DinoV3']
 
@@ -488,15 +488,17 @@ class DinoV3_Parts(DinoV3):
     def prefix_tokens(self, B):
         return super().prefix_tokens(B) + [self.Parts.expand(B, -1, -1)]
 
-    def part_attention(self, Atten):
+    def part_attention(self, Atten, do_logsum=True):
         """Log attention from part tokens to patch tokens -> B x P x H x W: log of the head- and block-mean
         softmax rows (exp of a row sums to <= 1, the rest is on the prefix tokens). Atten holds log weights of
         the prefix rows (DinoV3Attention.log_prefix_attention), averaged here in log space so nothing underflows to 0."""
         H, W = self._grid
         ps, npt = self.part_start, self.num_prefix_tokens
         L = torch.stack([at[:, ps:npt, npt:] for at in Atten], dim=0)   # top_k_layers, B, Parts, HW
-        L = torch.logsumexp(L.float(), dim=0) - math.log(L.shape[0])  # B, P, HW: log mean over blocks
-        return rearrange(L, "B P (H W) -> B P H W", H=H, W=W)
+        if do_logsum:
+            L = torch.logsumexp(L.float(), dim=0) - math.log(L.shape[0])  # B, P, HW: log mean over blocks
+        # return rearrange(L, "B P (H W) -> B P H W", H=H, W=W)
+        return rearrange(L, "... (H W) -> ... H W", H=H, W=W)
 
     def forward_part_heads(self, x):
         """Part features B x P x D: the part tokens, through the same fc_norm / head_drop as the cls feature."""
@@ -623,8 +625,11 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
         gate = self.part_gate(self.part_presence(parts), self.valid)   # B, P, 1
         feat = self.reid_feat(x)
         if self.part_match and not self.training:
-            # one flat B x (D + P*D + P) tensor, so the evaluator's update / all_gather / padding trim work unchanged;
-            # unpacked by Datasets/metrics.unpack_part_feats
+            # one flat B x (D + K*D + K) tensor over the K = TRAIN.SELECT_PARTS parts (all P if None), so the evaluator's
+            # update / all_gather / padding trim work unchanged; unpacked by Datasets/metrics.unpack_part_feats
+            if self.valid is not None:
+                keep = self.valid.nonzero(as_tuple=True)[0]
+                parts, gate = parts[:, keep], gate[:, keep]
             return torch.cat([feat.float(), parts.float().flatten(1), gate.squeeze(-1)], dim=1)
         feat = self.fuse_parts(feat, parts, gate)
         if not self.training:
@@ -632,11 +637,106 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
         return self.head(feat), feat
 
 
-def _create_dinov3(hf_hub_id, pretrained=True, use_loRA=None, by_parts=None, parts_nms_mode=None, **kwargs):
+class ReIDProj(nn.Module):
+    """Residual projection into the ReID space: x + fc(x). fc starts at zero, so it starts as the identity."""
+    def __init__(self, dim):
+        super().__init__()
+        self.fc = nn.Linear(dim, dim)
+        nn.init.zeros_(self.fc.weight)
+        nn.init.zeros_(self.fc.bias)
+
+    def forward(self, x):
+        return x + self.fc(x)
+
+
+class DinoV3_Parts_LoRA_Freeze(DinoV3_Parts):
+    """Stage-2 ReID (MODEL.PARTS_FREEZE) on a frozen part-pretrained model (MODEL.PARTS_PEFT checkpoint). No LoRA layers:
+    load_param folds the checkpoint's LoRA into the weights (alpha LORA_MERGE_ALPHA or LORA_ALPHA).
+    Trained: cls_token, final norm, reid_proj_cls, reid_proj_parts (one projection per TRAIN.SELECT_PARTS part),
+    head, and reg_token with train_reg (MODEL.FREEZE_TRAIN_REG). Parts outside TRAIN.SELECT_PARTS are dropped.
+    ReID feature: fuse_parts(proj(cls), proj(parts), gate); TEST.PART_MATCH: [cls | K parts | K gates].
+    No new parameter name contains 'head' (load_param(load_head=False) skips those keys).
+
+    patch_no_cls (MODEL.FREEZE_CLS_MASK): masked self-attention (every block): the patch queries attend to the patches,
+    registers and part tokens but not to cls (nor to the registers with train_reg). The cls query still attends to
+    every token; register / part-token rows are unchanged (still MODEL.PARTS_NO_CLS if set)."""
+    def __init__(self, train_reg=False, specific_parts=None, patch_no_cls=False, **kwargs):
+        for k in ('lora_rank', 'lora_alpha', 'lora_dropout', 'lora_mlp', 'train_norms', 'train_parts'):
+            kwargs.pop(k, None)   # args of the shared parts factory that this model does not use
+        super().__init__(**kwargs)
+        cfg = kwargs['config']
+        self.part_match = bool(cfg.TEST.PART_MATCH)
+        self.merge_alpha = cfg.MODEL.LORA_MERGE_ALPHA or cfg.MODEL.LORA_ALPHA   # alpha of the stage-1 LoRA
+        assert not set(specific_parts or []) - set(self.part_names), f"TRAIN.SELECT_PARTS not in {self.part_names}"
+        self.keep_parts = [p for p, n in enumerate(self.part_names) if not specific_parts or n in specific_parts]
+        self.patch_no_cls = bool(patch_no_cls)
+        self.train_reg = bool(train_reg)
+
+        self.new_params = list(self.new_params or []) + ['reid_']   # not in the hub checkpoint
+        self.reid_proj_cls = ReIDProj(self.embed_dim)
+        self.reid_proj_parts = nn.ModuleList([ReIDProj(self.embed_dim) for _ in self.keep_parts])
+
+        trainable = ('cls_token', 'norm.', 'reid_', 'head.') + (('reg_token',) if train_reg else ())
+        for name, param in self.named_parameters():
+            param.requires_grad = name.startswith(trainable)
+        self._print_trainable_params()
+
+    def attention_mask(self, N, device):
+        mask = super().attention_mask(N, device)   # MODEL.PARTS_NO_CLS mask of the part rows, or None
+        if not self.patch_no_cls:
+            return mask
+        npt = self.num_prefix_tokens
+        if mask is None:
+            mask = torch.ones(N, N, dtype=torch.bool, device=device)
+        mask[npt:, 0] = False     # patch queries -> patches, registers, part tokens (not cls)
+        if self.train_reg:
+            mask[npt:, 1:self.part_start] = False   # trained registers: patch queries do not attend to them either
+        return mask
+
+    @torch.jit.ignore
+    def no_weight_decay(self):   # 2-D projection biases: undecayed like 1-D biases
+        return set(super().no_weight_decay()) | {'reid_proj_cls.bias', 'reid_proj_parts.bias'}
+
+    def load_param(self, trained_path, load_head=True):
+        from model.utils.lora import load_param_merged
+        load_param_merged(self, trained_path, self.merge_alpha, load_head=load_head)
+
+    def debug(self, x):
+        image = x
+        H,W = image.shape[-2:]
+        save_tensor_as_image(image, "temp.png")
+        x, atten = self.forward_features(x, None )
+        atten = self.part_attention(atten, do_logsum=False)
+        parts = torch.ones((x.shape[0], self.num_parts - 1))
+        hm = F.interpolate(atten[0][:,:-1].float().exp(), size=(H,W), mode='bilinear', align_corners=False)
+        save_tensor_as_image(overlay_heatmap(image, hm, parts, norm="max", alpha=0.6, img_opacity=0.1), 'temp1.png')
+
+    def forward(self, x, cloth_id=None):
+        # self.debug(x)
+        x, _ = self.forward_features(x, cloth_id)
+        parts = self.forward_part_heads(x)                                       # B, P, D
+        
+        gate = self.part_gate(self.part_presence(parts)[:, self.keep_parts])     # B, K, 1
+        parts = parts[:, self.keep_parts]                                        # B, K, D
+        parts = torch.stack([proj(parts[:, i]) for i, proj in enumerate(self.reid_proj_parts)], dim=1)
+        
+        feat = self.reid_proj_cls(self.reid_feat(x))                             # B, D
+        if self.part_match and not self.training:
+            return torch.cat([feat.float(), parts.float().flatten(1), gate.squeeze(-1)], dim=1)
+        feat = self.fuse_parts(feat, parts, gate)
+        if not self.training:
+            return feat
+        return self.head(feat), feat
+
+
+def _create_dinov3(hf_hub_id, pretrained=True, use_loRA=None, by_parts=None, parts_nms_mode=None, parts_freeze=None,
+                   train_reg=False, patch_no_cls=False, **kwargs):
     if by_parts:
         # no LoRA variant of the NMS model yet: fail instead of silently training without LoRA
         assert not (parts_nms_mode and use_loRA), "MODEL.PARTS_NMS with MODEL.LORA is not implemented"
-        if parts_nms_mode:
+        if parts_freeze:
+            model = DinoV3_Parts_LoRA_Freeze(train_reg=train_reg, patch_no_cls=patch_no_cls, **kwargs)
+        elif parts_nms_mode:
             model = DinoV3_Parts_NMS(**kwargs)
         elif use_loRA:
             model = DinoV3_Parts_LoRA(**kwargs)
@@ -710,6 +810,13 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
     if parts_peft:
         kwargs['use_loRA'] = True
 
+    # MODEL.PARTS_FREEZE: stage-2 ReID on a frozen, LoRA-merged stage-1 model (DinoV3_Parts_LoRA_Freeze, no LoRA layers)
+    cfg = kwargs['config']
+    parts_freeze = bool(cfg.MODEL.PARTS_FREEZE)
+    assert not (parts_freeze and parts_peft), "MODEL.PARTS_FREEZE excludes MODEL.PARTS_PEFT"
+    assert not (parts_freeze and parts_nms_mode), "MODEL.PARTS_FREEZE excludes MODEL.PARTS_NMS"
+    assert parts_freeze or not cfg.MODEL.FREEZE_CLS_MASK, "MODEL.FREEZE_CLS_MASK needs MODEL.PARTS_FREEZE"
+
     kwargs.setdefault('global_pool', 'token')
 
     return _create_dinov3('timm/vit_large_patch16_dinov3.lvd1689m', pretrained=pretrained,
@@ -721,6 +828,8 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
                           specific_parts=kwargs['config'].TRAIN.SELECT_PARTS, train_norms=train_norms,
                           train_parts=parts_peft,
                           parts_nms_mode=parts_nms_mode, parts_no_cls=parts_no_cls,
+                          parts_freeze=parts_freeze, train_reg=bool(cfg.MODEL.FREEZE_TRAIN_REG),
+                          patch_no_cls=bool(cfg.MODEL.FREEZE_CLS_MASK),
 
                           **kwargs)
 

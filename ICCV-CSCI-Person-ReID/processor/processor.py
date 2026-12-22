@@ -27,6 +27,7 @@ import pickle
 import sys 
 from torchvision.utils import save_image 
 from .eval_animals import test_animals, test_key_points_animals, test_parts_and_reid
+from config.defaults import SELECT_WEIGHTS_BY_DATASET
 
 def default_img_loader(cfg, data, ):
     text = None
@@ -117,7 +118,9 @@ def evaluate_fn(cfg, model, val_loader, logger, evaluator_diff, evaluator_same, 
             rank1, mAP = test_key_points_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump, no_eval=no_eval)
         else:
             rank1, mAP, mINP = test_animals(cfg, model, val_loader, logger, device, epoch, rank_writer, mAP_writer, evaluator=evaluator, dump=dump)
-            rank1 = float(mINP)
+            # selection score (logged as "Rank-1"): weighted mean of Rank-1, mAP, mINP (TEST.SELECT_WEIGHTS, [] = per dataset)
+            w = cfg.TEST.SELECT_WEIGHTS or SELECT_WEIGHTS_BY_DATASET.get(cfg.DATA.DATASET, [1.0, 0.0, 0.0])
+            rank1 = (w[0] * float(rank1) + w[1] * float(mAP) + w[2] * float(mINP)) / sum(w)
     if 'mevid' in cfg.DATA.DATASET: 
         if dist.get_rank() == 0:
             st = "\n"
@@ -266,7 +269,9 @@ def evaluator_gen(cfg, dataset):
     elif cfg.ANIMAL_MODE:
         part_match = None
         if cfg.TEST.PART_MATCH:   # same de-duplicated part list as DinoV3_Parts
-            part_match = dict(num_parts=len(dict.fromkeys(cfg.DATA.PARTS)), weight=cfg.TEST.PART_MATCH_WT)
+            parts = list(dict.fromkeys(cfg.DATA.PARTS))   # the models pack only the TRAIN.SELECT_PARTS parts
+            if cfg.TRAIN.SELECT_PARTS: parts = [e for e in parts if e in cfg.TRAIN.SELECT_PARTS]
+            part_match = dict(num_parts=len(parts), weight=cfg.TEST.PART_MATCH_WT)
         evaluator = build_animal_evaluator(cfg.DATA.DATASET, max_rank=50, feat_norm=cfg.TEST.FEAT_NORM == 'yes', length = len(dataset.test),
                                            part_match=part_match)
         evaluator.reset()

@@ -51,6 +51,7 @@ RE_MAP = re.compile(r"mAP:\s*([\d.]+)%")
 RE_MINP = re.compile(r"mINP:\s*([\d.]+)%")
 RE_BEST = re.compile(r"Best Rank-1\s*([\d.]+)%,\s*Best Map\s*([\d.]+)%")
 RE_EVAL = re.compile(r"==> EVAL: Rank-1")
+RE_TERMINATED = re.compile(r"\*\*\* TERMINATING\.\.\.")  # early stop: run counts as complete
 RE_EPOCH = re.compile(r"Epoch(?:\[|:\s*)(\d+)")  # "Epoch[12] Iteration..." / "Validation Results - Epoch: 12"
 # required epochs per model (shell-style pattern on the row label); others use --epochs
 EPOCH_EXCEPTIONS = {"TransReID*": 120, "RotTrans*": 120, "AdaFreq*": 150}
@@ -114,9 +115,13 @@ def split_name(fname):
 
 
 def parse_log(path, test_mode=False):
-    """Return (result, tag, max_epoch); max_epoch = highest training epoch in the log (None if none)."""
+    """Return (result, tag, max_epoch, terminated); max_epoch = highest training epoch in the log
+    (None if none); terminated = the run was stopped early ("*** TERMINATING..." in the log)."""
+    terminated = False
+    with open(path, errors="ignore") as f:
+        terminated = any(RE_TERMINATED.search(line) for line in f)
     res, tag, max_epoch = _parse_log(path, test_mode)
-    return res, tag, max_epoch
+    return res, tag, max_epoch, terminated
 
 
 def _parse_log(path, test_mode=False):
@@ -198,7 +203,8 @@ def main():
     ap.add_argument("--epochs", type=int, default=60,
                     help="warn about training logs that reached fewer epochs than this "
                          "(default 60; 0 disables the check; for an -EVAL log its training log is checked). "
-                         "Models in EPOCH_EXCEPTIONS need more (TransReID*, RotTrans*: 120; AdaFreq*: 150)")
+                         "Models in EPOCH_EXCEPTIONS need more (TransReID*, RotTrans*: 120; AdaFreq*: 150). "
+                         "Runs stopped early ('*** TERMINATING...' in the log) always count as complete")
     ap.add_argument("--keep_incomplete", action="store_true",
                     help="still report results of runs that did not reach their required epochs "
                          "(by default they are left out of the table, CSV and markdown)")
@@ -293,7 +299,7 @@ def main():
             return sub if len(sub_models[sub]) == 1 else f"{sub}/{model}"
 
         for sub, model, ds, path, is_eval, train_path in entries:
-            res, tag, max_epoch = parse_log(path, test_mode=is_eval)
+            res, tag, max_epoch, terminated = parse_log(path, test_mode=is_eval)
             if res is None:
                 skipped.append(os.path.join(sub, os.path.basename(path)))
                 continue
@@ -301,8 +307,9 @@ def main():
             need = next((n for pat, n in EPOCH_EXCEPTIONS.items() if fnmatch.fnmatchcase(name, pat)),
                         args.epochs)
             if is_eval:  # test-only log: check the matching training log instead, if there is one
-                max_epoch = parse_log(train_path)[2] if train_path else None
-            if args.epochs and train_path and (max_epoch is None or max_epoch < need):
+                _, _, max_epoch, terminated = parse_log(train_path) if train_path else (None,) * 3 + (False,)
+            # an early-stopped run ("*** TERMINATING...") is complete whatever epoch it reached
+            if args.epochs and train_path and not terminated and (max_epoch is None or max_epoch < need):
                 parts = os.path.abspath(train_path).split(os.sep)
                 kept = any(repo in parts for repo in INCOMPLETE_OK.get(ds, []))
                 short_runs.append((name, ds, max_epoch, need, train_path, kept))
@@ -579,7 +586,7 @@ if __name__ == "__main__":
 
 # cd ~/Animal-ReID/
 # python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog --exclude_dir Not_needed Old_parts --no_new_run
-# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog --exclude_dir Baseline/ --fill_new_run 
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog --exclude_dir Not_needed/ --fill_new_run 
 # python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog ELPephants --exclude_dir Baseline/ --no_new_run
 # python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog ELPephants --exclude_dir Baseline/ Not_needed/ --no_new_run
 

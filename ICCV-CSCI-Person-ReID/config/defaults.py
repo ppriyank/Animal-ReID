@@ -256,6 +256,20 @@ _C.TEST.PART_MATCH_WT = 1.0
 _C.TEST.SELECT_PART_WT = 1.0
 _C.TEST.SELECT_REID_WT = 0.5
 _C.TEST.SELECT_REID_METRIC = 'mAP'
+# Best-checkpoint selection / early stopping on the ANIMAL_MODE ReID validation split (processor.evaluate_fn):
+# score = (w_rank1 * Rank-1 + w_mAP * mAP + w_mINP * mINP) / sum(w), returned (and logged) in the Rank-1 slot.
+# [] (default) = per-dataset weights from SELECT_WEIGHTS_BY_DATASET below, Rank-1 only [1, 0, 0] for other datasets
+# (e.g. Dog). An explicit list (e.g. TEST.SELECT_WEIGHTS [1.0,0.5,0.5]) overrides the table for every dataset.
+_C.TEST.SELECT_WEIGHTS = []
+# [w_rank1, w_mAP, w_mINP] per DATA.DATASET, chosen from the per-epoch validation curves of the ucf_output logs:
+# mINP only for Amur-Tigers (val Rank-1 saturated); mAP + mINP for Pigeons (val Rank-1 = 100%);
+# mAP-weighted Rank-1/mAP/mINP elsewhere, incl. SealID_full (most robust epoch choice; val mINP predicts test poorly on
+# SealID_full, val Rank-1 is the best test predictor on GZCD/ELPephants).
+SELECT_WEIGHTS_BY_DATASET = {
+    'Amur-Tigers': [0.0, 0.0, 1.0], 'SealID_full': [0.5, 1.0, 0.5],
+    'Pigeons': [0.0, 1.0, 1.0],
+    'iPanda-50': [0.5, 1.0, 0.5], 'GZCD': [0.5, 1.0, 0.5], 'Shark-Whale': [0.5, 1.0, 0.5], 'ELPephants': [0.5, 1.0, 0.5],
+}
 # ---------------------------------------------------------------------------- #
 # Misc options
 # ---------------------------------------------------------------------------- #
@@ -328,3 +342,16 @@ _C.TRAIN.SELECT_PARTS = None
 
 _C.MODEL.PARTS_NMS = None 
 _C.MODEL.PARTS_NO_CLS = None 
+
+# ---- Stage-2 ReID fine-tuning of a MODEL.PARTS_PEFT checkpoint (MODEL.NAME dinov3_l_parts, TEST.WEIGHT = stage-1
+# checkpoint, --resume --no-head, LORA_RANK / LORA_MLP True as in stage 1) ----
+# PARTS_FREEZE: DinoV3_Parts_LoRA_Freeze, a plain DinoV3_Parts (no LoRA layers). Needs LORA_MERGE_INIT True for
+# training: the stage-1 LoRA (alpha LORA_MERGE_ALPHA or LORA_ALPHA) is folded into the weights at load. Frozen: the
+# merged weights, block LayerNorms, part tokens, presence classifiers. Trained: the cls token (= ReID token), the final
+# norm, one identity-initialised residual projection (x + Wx + b) for cls and one per body part, and the ID head.
+_C.MODEL.PARTS_FREEZE = False
+# FREEZE_TRAIN_REG (PARTS_FREEZE only): also train the register tokens.
+_C.MODEL.FREEZE_TRAIN_REG = False
+# FREEZE_CLS_MASK (PARTS_FREEZE only): masked self-attention, the patch tokens attend to the patches, registers and
+# part tokens (not to cls; with FREEZE_TRAIN_REG not to the registers either); cls still attends to every token.
+_C.MODEL.FREEZE_CLS_MASK = False

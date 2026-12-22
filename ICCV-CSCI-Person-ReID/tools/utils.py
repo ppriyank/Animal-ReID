@@ -80,6 +80,11 @@ def save_checkpoint(state, is_best, fpath='checkpoint.pth.tar'):
     if is_best:
         shutil.copy(fpath, osp.join(osp.dirname(fpath), 'best_model.pth.tar'))
 
+
+def save_tensor_as_image(tensor, filename, normalize=True):
+    save_image(tensor, filename, normalize=normalize)
+    
+
 '''
 class Logger(object):
     """
