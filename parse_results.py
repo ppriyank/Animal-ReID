@@ -10,6 +10,9 @@ A "new_run" folder inside a model's folder (e.g. Done/Dinov3-B/new_run/) holds r
 their own row ("└ new_run") right under the model's row, and --models <model> selects both rows.
 --fill_new_run fills the datasets missing from a new_run row with the parent model's results;
 --no_new_run leaves all new_run folders out.
+Every log in a subfolder must have the same name apart from the dataset (and -EVAL); folders that
+mix names are listed in a warning. Long name pieces shared by many rows are shown as short forms
+(SHORT_FORMS, explained in a footnote under the table); --full_names shows the full labels.
 For every log the "final" number is chosen as:
   1. the last test-mode evaluation ("==> EVAL: ..."), if the log has one   [tag: T]
   2. else the validation block matching the final "Best Rank-1 X, Best Map Y" line [tag: B]
@@ -79,6 +82,18 @@ AVG = "Avg"        # extra column group: mean of each metric over the datasets a
 PARTIAL = "†"      # marks an Avg computed over fewer than all datasets (not ranked)
 NEW_RUN = "new_run"  # <model folder>/new_run/ = re-runs of that model, shown as a 2nd row under it
 
+# Short forms for long name pieces shared by many rows: (regex on the row label, short form, meaning).
+# Applied to the row labels of the terminal table and the markdown (CSV and warnings keep full names);
+# every short form that is used gets a footnote under the table. --full_names turns this off.
+SHORT_FORMS = [
+    (r"Dv3-Pts-No-CE_Smo|Dv3-Pt-NCE-Sm", "Dv3P",
+     "Dv3-Pts-No-CE_Smo (= Dv3-Pt-NCE-Sm): DINOv3 parts model, no ID/CE loss and no part-KL smoothing "
+     "(MODEL.ID_LOSS_WEIGHT 0, TRAIN.PART_KL_SMOOTH 0)"),
+    (r"No_PtSc_Samp", "NPS",
+     "No_PtSc_Samp: no part-score loss (TRAIN.PART_SCORE_WT 0) + part-ID sampler "
+     "(DATA.SAMPLER softmax_triplet_parts_id)"),
+]
+
 
 def parent_of(name):
     """Row label of the model a new_run row belongs to (the name itself for ordinary rows)."""
@@ -86,9 +101,17 @@ def parent_of(name):
     return name[:-len(suffix)] if name.endswith(suffix) else name
 
 
+def shorten(name):
+    """name with every SHORT_FORMS piece replaced by its short form."""
+    for pat, short, _ in SHORT_FORMS:
+        name = re.sub(pat, short, name)
+    return name
+
+
 def row_key(name):
-    """Sort key: similar names adjacent, a model's new_run row directly below the model."""
-    return similarity_key(parent_of(name)), name != parent_of(name)
+    """Sort key: similar names adjacent (spellings sharing a short form count as equal),
+    a model's new_run row directly below the model."""
+    return similarity_key(shorten(parent_of(name))), name != parent_of(name)
 
 def similarity_key(name):
     """Sort key that puts near-identical model names next to each other: case and
@@ -213,6 +236,8 @@ def main():
                          f"results (shown dimmed / in italics), so its Avg covers every dataset")
     ap.add_argument("--no_new_run", action="store_true",
                     help=f"ignore every {NEW_RUN} folder: no {NEW_RUN} rows, only the original runs")
+    ap.add_argument("--full_names", action="store_true",
+                    help="show full row labels (no SHORT_FORMS abbreviations / footnotes)")
     # argparse silently keeps only the last of a repeated option (e.g. a 2nd --existing_dir
     # replaces the first list), so refuse repeats instead
     seen = set()
@@ -251,6 +276,7 @@ def main():
     # ---- collect logs recursively, grouped by subfolder ----
     skipped = []
     short_runs = []  # (row label, dataset, epochs reached or None, path)
+    mixed_names = []  # (folder, {name without dataset: [files]}) for subfolders whose logs disagree
 
     def collect(log_dirs, eval_only):
         """Return [(subfolder, model, dataset, path, is_eval, train_path)] for all logs under log_dirs."""
@@ -266,7 +292,7 @@ def main():
                 sub = "" if sub == "." else sub
                 dirs[:] = sorted(d for d in dirs
                                  if not dir_excluded(os.path.join(root, d), os.path.join(sub, d)))
-                found = []
+                found, names = [], {}  # names: model name (filename minus dataset) -> files
                 for fname in sorted(files):
                     if not fname.endswith(".txt"):
                         continue
@@ -274,12 +300,17 @@ def main():
                     if ds is None:
                         skipped.append(os.path.join(sub, fname))
                         continue
-                    if ds in excluded:
-                        continue
                     is_eval = model.endswith(EVAL_SUFFIX)
                     if is_eval:
                         model = model[:-len(EVAL_SUFFIX)]
+                    names.setdefault(model, []).append(fname)
+                    if ds in excluded:
+                        continue
                     found.append((sub, model, ds, os.path.join(root, fname), is_eval))
+                # every log in a model's subfolder must have the same name apart from the dataset
+                # (and the -EVAL suffix); the top of log_dir may mix models on purpose
+                if sub and len(names) > 1:
+                    mixed_names.append((root, names))
                 evals = {(e[1], e[2]) for e in found if e[4]}
                 train = {(e[1], e[2]): e[3] for e in found if not e[4]}
                 # an -EVAL log replaces the training log of the same model/dataset; the training
@@ -364,6 +395,16 @@ def main():
     # display label: a new_run row sitting right under its model is shown as an indented sub-row
     disp = {m: (f"  └ {NEW_RUN}" if parent_of(m) != m and i and models[i - 1] == parent_of(m) else m)
             for i, m in enumerate(models)}
+    used_short = []  # (short form, meaning) of the SHORT_FORMS that appear in the table
+    if not args.full_names:
+        for pat, short, meaning in SHORT_FORMS:
+            hit = False
+            for m in models:
+                new = re.sub(pat, short, disp[m])
+                hit |= new != disp[m]
+                disp[m] = new
+            if hit:
+                used_short.append((short, meaning))
 
     def val(model, d, m):
         res = table.get((model, d), (None, None))[0]
@@ -499,6 +540,8 @@ def main():
         if carried:
             notes += ["", f"{NEW_RUN}: " + ("dimmed" if color else "some") +
                       " values are carried over from the parent model (--fill_new_run)"]
+        if used_short:
+            notes += [""] + [f"{short} = {meaning}" for short, meaning in used_short]
         return "\n".join([legend, "", *out, *notes])
 
 
@@ -546,6 +589,8 @@ def main():
                    f"the model has (not ranked)."] if partial else []),
             *(["", f"*Italic* {NEW_RUN} values are carried over from the parent model."]
               if carried else []),
+            *([""] + [f"- **{short}** = {meaning}" for short, meaning in used_short]
+              if used_short else []),
         ])
 
     print(to_terminal(sys.stdout.isatty()))
@@ -575,6 +620,13 @@ def main():
               f"(test-only run?), cannot verify, still shown:", file=sys.stderr)
         for name, ds, ep, need, path, _ in unverified:
             print(f"  {name} / {ds}  ({path})", file=sys.stderr)
+    if mixed_names:
+        print(f"\nWarning: {len(mixed_names)} folder(s) hold logs whose names differ beyond the "
+              f"dataset name (expected one model per folder):", file=sys.stderr)
+        for folder, names in mixed_names:
+            print(f"  {folder}", file=sys.stderr)
+            for model, files in sorted(names.items(), key=lambda kv: -len(kv[1])):
+                print(f"    {model}  ({len(files)} file(s): {', '.join(files)})", file=sys.stderr)
     if skipped:
         print("Skipped (unknown dataset or no results): " + ", ".join(skipped), file=sys.stderr)
 
@@ -585,9 +637,9 @@ if __name__ == "__main__":
 
 
 # cd ~/Animal-ReID/
-# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=6 --exclude Dog --exclude_dir Not_needed Old_parts --no_new_run
-# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog --exclude_dir Not_needed/ --fill_new_run 
-# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog ELPephants --exclude_dir Baseline/ --no_new_run
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=2 --exclude Dog --exclude_dir Not_needed Old_parts --no_new_run
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=7 --exclude Dog  SealID_full Shark-Whale Pigeons --exclude_dir Not_needed/ --fill_new_run 
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=2 --exclude Dog --exclude_dir Baseline/ Not_needed/ 
 # python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog ELPephants --exclude_dir Baseline/ Not_needed/ --no_new_run
 
 

@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=C_18
+#SBATCH --job-name=C_20
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem24
+#SBATCH -C gmem80
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
@@ -92,6 +92,7 @@ echo "Global batch $((BATCH*NUM_GPU)) ($BATCH x $NUM_GPU GPUs) -> BASE_LR $LR, w
 
 
 items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
+items=("iPanda-50" "Amur-Tigers" "GZCD" "ELPephants")
 LOG=50
 
 # items=("Dog")
@@ -198,7 +199,7 @@ for DATASET in "${items[@]}"; do
     CUDA_VISIBLE_DEVICES=0,1 python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
         train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
         MODEL.NAME $MODEL DATA.TEST_BATCH 10 $LORA_ARGS \
-        TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
+        TEST.WEIGHT $WT SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt
 done
 
 
@@ -206,7 +207,7 @@ done
 
 
 
-# srun --pty bash 
+# srun --pty bash
 rsync -a ucf_output/* ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
 
 

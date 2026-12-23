@@ -355,3 +355,83 @@ _C.MODEL.FREEZE_TRAIN_REG = False
 # FREEZE_CLS_MASK (PARTS_FREEZE only): masked self-attention, the patch tokens attend to the patches, registers and
 # part tokens (not to cls; with FREEZE_TRAIN_REG not to the registers either); cls still attends to every token.
 _C.MODEL.FREEZE_CLS_MASK = False
+# FREEZE_PART_SCALE (PARTS_FREEZE only): weight of the part term of the ReID feature,
+# feature = normalize(proj(cls)) + FREEZE_PART_SCALE * presence-weighted mean of the normalized projected parts.
+# 1.0 = the parts added as they are (default); None = no part term, the cls feature alone (the part projections are
+# then frozen); another weight as a decimal, e.g. 0.5 (yacs rejects an int such as 1 or 0 for this float key).
+# FREEZE_PART_SCALE_LR: None = that weight is fixed (default); a number = it is learned (parameter reid_part_scale,
+# starting at FREEZE_PART_SCALE, not weight-decayed) with LR FREEZE_PART_SCALE_LR x SOLVER.BASE_LR. AdamW moves a
+# parameter by about one LR per step and a B8/K2 stage-2 run has ~5k (Amur-Tigers, ELPephants, SealID_full) to ~15k
+# (iPanda-50) steps of a 1e-4 -> 1e-5 cosine: at x1 it could move by at most ~0.3-0.8, hence x10 to learn it from 0.
+# Learned from 0 (training starts from the cls feature): FREEZE_PART_SCALE 0.0 FREEZE_PART_SCALE_LR 10.0.
+_C.MODEL.FREEZE_PART_SCALE = 1.0
+_C.MODEL.FREEZE_PART_SCALE_LR = None
+
+# ---- Localize, then zoom in (MODEL.NAME zoom_reid) and part erasing (any model) ----
+# ZOOM_ONLINE: a frozen part-pretrained teacher (a MODEL.PARTS_PEFT checkpoint, train_distill.py --teacher-opts) makes the
+# student's inputs on the fly, for every batch, in training AND at test time (train_distill.TeacherViews; nothing on
+# disk). Train and evaluate with train_distill.py. The loader is the standard one (transform_train / transform_test); with
+# zoom crops train_distill.py loads its TRAINING images at ZOOM_ONLINE_SIZE x ZOOM_ONLINE_SIZE (the training crops are cut
+# from them), else at DATA.IMG_HEIGHT x IMG_WIDTH. The test / validation images are always
+# DATA.IMG_HEIGHT x IMG_WIDTH (224 x 224), the same test input as every other model; the test crops are cut from them.
+# ZOOM_ONLINE_SIZE 224 (= the test size): the training crops are made exactly as the test crops; a larger size (e.g. 672)
+# gives sharper training crops than the test ones (a train / test mismatch).
+# At run time the image is resized to DATA.IMG_HEIGHT x IMG_WIDTH (the global view, the teacher's input) and replicated
+# per part (the crops, resized to the same size).
+# AUG.RE_PROB random erasing runs in the loader, before the teacher: pass AUG.RE_PROB 0.0 to keep the parts visible to it.
+# A teacher part map -> a box: the smallest set of most-attended patches holding ZOOM_BOX_MASS of the map, its bounding
+# box; a zoom crop grows it by ZOOM_BOX_PAD x its side on each side, to at least ZOOM_BOX_MIN x the shorter image side,
+# square, inside the image. Every part gets a zoom crop; part erasing only erases parts whose teacher presence
+# probability is >= ZOOM_PRESENCE_THR.
+_C.DATA.ZOOM_ONLINE = False
+_C.DATA.ZOOM_ONLINE_SIZE = 224
+_C.DATA.ZOOM_BOX_MASS = 0.6
+_C.DATA.ZOOM_BOX_PAD = 0.25
+_C.DATA.ZOOM_BOX_MIN = 0.2
+_C.DATA.ZOOM_PRESENCE_THR = 0.5
+# ZOOM_VIZ (DATA.ZOOM_ONLINE with zoom crops): draw the part boxes (thin: tight box, thick: crop; present parts, name +
+# presence) and save the 1 + P views of the first N test images (rank 0) in OUTPUT_DIR/zoom_viz. 0 = off.
+_C.TEST.ZOOM_VIZ = 0
+# zoom_reid (model/zoom_reid.py): TransReID's JPM model with the P part crops as its local branches. The whole image
+# goes through the ViT + b1 (a copy of its last block), every crop through the ViT + b2 (another copy); each of the
+# 1 + P features has its own bottleneck + ID classifier. Loss (default train step, loss/make_loss.py, as TransReID):
+# 0.5 * global + 0.5 * mean over the crops, for ID and triplet. Test: concat [global, crop_1 / P, ..., crop_P / P].
+# ZOOM_BACKBONE: timm ViT with a cls token. ~6M: vit_tiny_patch16_224.augreg_in21k_ft_in1k (5.5M, 192-d),
+# deit_tiny_patch16_224.fb_in1k (5.7M).
+_C.MODEL.ZOOM_BACKBONE = 'vit_tiny_patch16_224.augreg_in21k_ft_in1k'
+# ZOOM_PARTS: True = one crop per part (DATA.PARTS filtered by TRAIN.SELECT_PARTS), P = 6 -> 7 views; needs
+# DATA.ZOOM_ONLINE. False = the whole image only (TransReID without JPM; the no-zoom control).
+_C.MODEL.ZOOM_PARTS = True
+# ZOOM_NECK: bottleneck norm, 'layernorm' or 'batchnorm' (TransReID's BNNeck); its shift is frozen at 0 either way.
+_C.MODEL.ZOOM_NECK = 'layernorm'
+# ZOOM_NECK_FEAT: test features from 'before' or 'after' the bottlenecks (TransReID's TEST.NECK_FEAT; its ViT configs
+# use 'before').
+_C.MODEL.ZOOM_NECK_FEAT = 'before'
+# Part erasing (train only, any student; needs DATA.ZOOM_ONLINE; set AUG.RE_PROB 0 to replace random erasing): with
+# probability PART_ERASE_PROB, 1 .. PART_ERASE_MAX randomly sampled present parts are erased from the image's views:
+# their box (as above, without the crop growth) grown by PART_ERASE_PAD x its side, filled with the value RandomErasing
+# uses, in the global view and in every zoom crop except the erased part's own crop (kept, so the part is still seen
+# zoomed in). Parts whose erase box covers more than PART_ERASE_MAX_AREA of the image are not erased
+# (e.g. the legs of a lying animal span the whole image; RandomErasing's area limit is 0.4 too). 0 = off.
+_C.AUG.PART_ERASE_PROB = 0.0
+_C.AUG.PART_ERASE_MAX = 2
+_C.AUG.PART_ERASE_PAD = 0.1
+_C.AUG.PART_ERASE_MAX_AREA = 0.4
+# View random erasing (train only, DATA.ZOOM_ONLINE): RandomErasing (data/img_transforms.py, same area / aspect / fill)
+# applied after the teacher has made the views, to each view (global + every part crop) independently with probability
+# VIEW_RE_PROB. Pass AUG.RE_PROB 0.0 with it, so the loader does not erase before the teacher. 0 = off.
+_C.AUG.VIEW_RE_PROB = 0.0
+
+# ---- Part-attention distillation (train_distill.py, MODEL.NAME dinov3_l_parts) ----
+# PARTS_DISTILL: student DinoV3_Parts_LoRA_Distill = DinoV3_Parts_LoRA from the DINOv3 hub weights (no --resume), with
+# LoRA (+ LORA_MLP / LORA_TRAIN_NORMS) and part tokens trained on the ReID dataset; no part scores / presence
+# classifiers (uniform part fusion). Pass it to the eval too.
+_C.MODEL.PARTS_DISTILL = False
+# The frozen teacher's own options come from train_distill.py --teacher-opts (no config keys).
+# KL(teacher || student) of the part -> patch attention, each renormalised over the patch tokens, temperature
+# DISTILL_TEMP (loss x T^2): loss.custom_loss.Part_KL_Loss with label smoothing DISTILL_KL_SMOOTH;
+# DISTILL_PRESENCE_GATE = distill only the (image, part) pairs the teacher sees (presence probability > 0.5).
+_C.TRAIN.DISTILL_WT = 1.0
+_C.TRAIN.DISTILL_TEMP = 1.0
+_C.TRAIN.DISTILL_PRESENCE_GATE = True
+_C.TRAIN.DISTILL_KL_SMOOTH = 0.0

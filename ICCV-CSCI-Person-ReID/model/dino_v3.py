@@ -521,11 +521,15 @@ class DinoV3_Parts(DinoV3):
         return gate.unsqueeze(-1)
 
     @staticmethod
-    def fuse_parts(feat, parts, gate):
+    def fuse_parts(feat, parts, gate, scale=None):
         """ReID feature: unit-norm cls + presence-weighted mean of the unit-norm parts (same scale). Divided by the
         total gate, not P, so absent parts (gate ~0) do not dilute the present ones; clamp(min=1) lets the part
-        term fade out when (almost) no part is present."""
-        return F.normalize(feat, dim=-1) + (F.normalize(parts, dim=-1) * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+        term fade out when (almost) no part is present. scale: optional weight of the part term (DinoV3_Parts_LoRA_Freeze:
+        MODEL.FREEZE_PART_SCALE, fixed or the learned reid_part_scale); None = 1, the same arithmetic."""
+        part = (F.normalize(parts, dim=-1) * gate).sum(1) / gate.sum(1).clamp(min=1.0)
+        if scale is not None:
+            part = scale * part
+        return F.normalize(feat, dim=-1) + part
 
     def forward(self, x, cloth_id=None):
         x, Atten = self.forward_features(x, cloth_id)
@@ -580,8 +584,10 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
     PART_PARAMS = ('Parts',)            # Parts, Parts_score, Parts_presence.*
 
     def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, specific_parts=None,
-                 train_norms=False, train_parts=False, **kwargs):
+                 train_norms=False, train_parts=False, print_params=True, teacher_mode=None, **kwargs):
         super().__init__(qkv_bias=qkv_bias, **kwargs)
+
+        self.teacher_mode = teacher_mode
         self.new_params = list(self.new_params or []) + ['lora']   # lora keys are not in the hub checkpoint
         self.reid_output = not train_parts
         cfg = kwargs.get('config')
@@ -615,7 +621,8 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
                 for child, m in list(blk.mlp.named_children()):
                     if isinstance(m, nn.Linear):
                         setattr(blk.mlp, child, Linear(m.in_features, m.out_features, bias=m.bias is not None, **lora))
-        self._print_trainable_params()
+        if print_params:
+            self._print_trainable_params()
 
     def forward(self, x, cloth_id=None):
         if not self.reid_output:
@@ -635,6 +642,55 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
         if not self.training:
             return feat
         return self.head(feat), feat
+
+
+class DinoV3_Parts_LoRA_Distill(DinoV3_Parts_LoRA):
+    """Student for part-attention distillation (MODEL.PARTS_DISTILL, trained by train_distill.py).
+
+    DinoV3_Parts_LoRA without the part scores (Parts_score) and the part presence classifiers (Parts_presence), and
+    with part tokens for the TRAIN.SELECT_PARTS parts only (in DATA.PARTS order; all DATA.PARTS if None). Started from
+    the DINOv3 hub weights like the LoRA baseline: frozen DINOv3, trained LoRA (+ MLP / LayerNorms with LORA_MLP /
+    LORA_TRAIN_NORMS), the TRAINABLE prefixes and the part tokens (fresh). Their attention on the patches is distilled
+    from the same-named parts of a frozen part-pretrained teacher (a MODEL.PARTS_PEFT checkpoint with all the parts,
+    train_distill.py --teacher-opts).
+
+    ReID feature: fuse_parts with a uniform gate (mean over the part features).
+    train: (cls_score, feat, part_log_atten B x K x h x w), K = number of selected parts
+    eval: feat; TEST.PART_MATCH: [cls feat | K part feats | K gates (= 1)] packed, as DinoV3_Parts_LoRA."""
+
+    def __init__(self, Parts=None, specific_parts=None, **kwargs):
+        assert Parts, "DinoV3_Parts_LoRA_Distill needs the list of part names (cfg.DATA.PARTS)"
+        part_names = list(dict.fromkeys(Parts))
+        if specific_parts:
+            unknown = set(specific_parts) - set(part_names)
+            assert not unknown, f"TRAIN.SELECT_PARTS {sorted(unknown)} not in DATA.PARTS {part_names}"
+            part_names = [n for n in part_names if n in specific_parts]
+        kwargs['train_parts'] = True        # part tokens trainable
+        # only the selected parts get a token: every part of the model is used, so no `valid` mask (None)
+        super().__init__(Parts=part_names, specific_parts=None, print_params=False, **kwargs)
+        self.reid_output = True
+        del self.Parts_score, self.Parts_presence
+        self.part_score_optimizer = None
+        self._print_trainable_params()
+
+    @torch.jit.ignore
+    def no_optimizer(self):
+        return set()                        # no Parts_score: nothing has its own optimizer
+
+    def part_presence(self, parts):
+        raise NotImplementedError("DinoV3_Parts_LoRA_Distill has no part presence classifiers")
+
+    def forward(self, x, cloth_id=None):
+        x, Atten = self.forward_features(x, cloth_id)
+        parts = self.forward_part_heads(x)                                  # B, K, D
+        gate = parts.new_ones(*parts.shape[:2], 1, dtype=torch.float32)     # B, K, 1: uniform
+        feat = self.reid_feat(x)
+        if self.part_match and not self.training:
+            return torch.cat([feat.float(), parts.float().flatten(1), gate.squeeze(-1)], dim=1)
+        feat = self.fuse_parts(feat, parts, gate)
+        if not self.training:
+            return feat
+        return self.head(feat), feat, self.part_attention(Atten)
 
 
 class ReIDProj(nn.Module):
@@ -659,8 +715,18 @@ class DinoV3_Parts_LoRA_Freeze(DinoV3_Parts):
 
     patch_no_cls (MODEL.FREEZE_CLS_MASK): masked self-attention (every block): the patch queries attend to the patches,
     registers and part tokens but not to cls (nor to the registers with train_reg). The cls query still attends to
-    every token; register / part-token rows are unchanged (still MODEL.PARTS_NO_CLS if set)."""
-    def __init__(self, train_reg=False, specific_parts=None, patch_no_cls=False, **kwargs):
+    every token; register / part-token rows are unchanged (still MODEL.PARTS_NO_CLS if set).
+
+    part_scale (MODEL.FREEZE_PART_SCALE): weight of the part term of the ReID feature,
+    fuse_parts(proj(cls), proj(parts), gate, part_scale). 1 = the parts added as they are (default); None = no part
+    term, the cls feature alone normalize(proj(cls)), the part projections frozen at their identity init (still packed
+    for TEST.PART_MATCH). part_scale_lr (MODEL.FREEZE_PART_SCALE_LR): None = that weight is fixed (default); a number =
+    it is learned, the parameter reid_part_scale starting at part_scale, with LR part_scale_lr x SOLVER.BASE_LR (via
+    lr_scale / make_optimizer) and no weight decay. Only a learned weight is a parameter (and a checkpoint key)."""
+    def __init__(self, train_reg=False, specific_parts=None, patch_no_cls=False, part_scale=1.0, part_scale_lr=None,
+                 **kwargs):
+        assert part_scale is not None or part_scale_lr is None, \
+            "MODEL.FREEZE_PART_SCALE_LR learns the part weight from MODEL.FREEZE_PART_SCALE: set it to a number, not None"
         for k in ('lora_rank', 'lora_alpha', 'lora_dropout', 'lora_mlp', 'train_norms', 'train_parts'):
             kwargs.pop(k, None)   # args of the shared parts factory that this model does not use
         super().__init__(**kwargs)
@@ -675,10 +741,17 @@ class DinoV3_Parts_LoRA_Freeze(DinoV3_Parts):
         self.new_params = list(self.new_params or []) + ['reid_']   # not in the hub checkpoint
         self.reid_proj_cls = ReIDProj(self.embed_dim)
         self.reid_proj_parts = nn.ModuleList([ReIDProj(self.embed_dim) for _ in self.keep_parts])
+        # weight of the part term: None (no parts), a fixed number, or a parameter learned from it (part_scale_lr set)
+        self.part_scale_lr = part_scale_lr
+        self.reid_part_scale = None if part_scale is None else float(part_scale)
+        if part_scale_lr is not None:
+            self.reid_part_scale = nn.Parameter(torch.tensor(self.reid_part_scale))
 
         trainable = ('cls_token', 'norm.', 'reid_', 'head.') + (('reg_token',) if train_reg else ())
         for name, param in self.named_parameters():
             param.requires_grad = name.startswith(trainable)
+        if self.reid_part_scale is None:   # no part term: the part projections are not used, keep them frozen
+            self.reid_proj_parts.requires_grad_(False)
         self._print_trainable_params()
 
     def attention_mask(self, N, device):
@@ -695,7 +768,17 @@ class DinoV3_Parts_LoRA_Freeze(DinoV3_Parts):
 
     @torch.jit.ignore
     def no_weight_decay(self):   # 2-D projection biases: undecayed like 1-D biases
-        return set(super().no_weight_decay()) | {'reid_proj_cls.bias', 'reid_proj_parts.bias'}
+        skip = set(super().no_weight_decay()) | {'reid_proj_cls.bias', 'reid_proj_parts.bias'}
+        if self.part_scale_lr is not None:
+            skip.add('reid_part_scale')   # decay would pull the part weight back to 0 (cls-only)
+        return skip
+
+    @torch.jit.ignore
+    def lr_scale(self):
+        """Per-parameter LR factors (x SOLVER.BASE_LR) applied by make_optimizer. With AdamW a parameter moves about one
+        LR per step and a stage-2 run has only ~5k-15k steps (B8/K2, 60 epochs, cosine 1e-4 -> 1e-5): at x1
+        reid_part_scale could not reach the weight 1 of the plain fusion, hence MODEL.FREEZE_PART_SCALE_LR."""
+        return {'reid_part_scale': float(self.part_scale_lr)} if self.part_scale_lr is not None else {}
 
     def load_param(self, trained_path, load_head=True):
         from model.utils.lora import load_param_merged
@@ -722,20 +805,30 @@ class DinoV3_Parts_LoRA_Freeze(DinoV3_Parts):
         
         feat = self.reid_proj_cls(self.reid_feat(x))                             # B, D
         if self.part_match and not self.training:
+            # packed as before, without reid_part_scale: the evaluator L2-normalises cls and every part on its own
+            # (a scale on the parts would cancel) and weights the part distances by TEST.PART_MATCH_WT instead; set
+            # that to the part weight (MODEL.FREEZE_PART_SCALE or the learned reid_part_scale) to match the fused feature
             return torch.cat([feat.float(), parts.float().flatten(1), gate.squeeze(-1)], dim=1)
-        feat = self.fuse_parts(feat, parts, gate)
+        if self.reid_part_scale is None:                                         # no part term: cls only
+            feat = F.normalize(feat, dim=-1)
+        else:
+            feat = self.fuse_parts(feat, parts, gate, self.reid_part_scale)      # 1 = the parts as they are
         if not self.training:
             return feat
         return self.head(feat), feat
 
 
 def _create_dinov3(hf_hub_id, pretrained=True, use_loRA=None, by_parts=None, parts_nms_mode=None, parts_freeze=None,
-                   train_reg=False, patch_no_cls=False, **kwargs):
+                   train_reg=False, patch_no_cls=False, parts_distill=False, part_scale=1.0, part_scale_lr=None,
+                   **kwargs):
     if by_parts:
         # no LoRA variant of the NMS model yet: fail instead of silently training without LoRA
         assert not (parts_nms_mode and use_loRA), "MODEL.PARTS_NMS with MODEL.LORA is not implemented"
-        if parts_freeze:
-            model = DinoV3_Parts_LoRA_Freeze(train_reg=train_reg, patch_no_cls=patch_no_cls, **kwargs)
+        if parts_distill:
+            model = DinoV3_Parts_LoRA_Distill(**kwargs)
+        elif parts_freeze:
+            model = DinoV3_Parts_LoRA_Freeze(train_reg=train_reg, patch_no_cls=patch_no_cls, part_scale=part_scale,
+                                             part_scale_lr=part_scale_lr, **kwargs)
         elif parts_nms_mode:
             model = DinoV3_Parts_NMS(**kwargs)
         elif use_loRA:
@@ -816,6 +909,13 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
     assert not (parts_freeze and parts_peft), "MODEL.PARTS_FREEZE excludes MODEL.PARTS_PEFT"
     assert not (parts_freeze and parts_nms_mode), "MODEL.PARTS_FREEZE excludes MODEL.PARTS_NMS"
     assert parts_freeze or not cfg.MODEL.FREEZE_CLS_MASK, "MODEL.FREEZE_CLS_MASK needs MODEL.PARTS_FREEZE"
+    assert parts_freeze or (cfg.MODEL.FREEZE_PART_SCALE == 1.0 and cfg.MODEL.FREEZE_PART_SCALE_LR is None), \
+        "MODEL.FREEZE_PART_SCALE / FREEZE_PART_SCALE_LR need MODEL.PARTS_FREEZE"
+
+    # MODEL.PARTS_DISTILL: ReID student with part tokens + LoRA from the hub weights (DinoV3_Parts_LoRA_Distill)
+    parts_distill = bool(cfg.MODEL.PARTS_DISTILL)
+    assert not (parts_distill and (parts_peft or parts_freeze or parts_nms_mode)), \
+        "MODEL.PARTS_DISTILL excludes MODEL.PARTS_PEFT / PARTS_FREEZE / PARTS_NMS"
 
     kwargs.setdefault('global_pool', 'token')
 
@@ -829,7 +929,9 @@ def dinov3_large_patch16_parts(pretrained=True, **kwargs) -> DinoV3:
                           train_parts=parts_peft,
                           parts_nms_mode=parts_nms_mode, parts_no_cls=parts_no_cls,
                           parts_freeze=parts_freeze, train_reg=bool(cfg.MODEL.FREEZE_TRAIN_REG),
-                          patch_no_cls=bool(cfg.MODEL.FREEZE_CLS_MASK),
+                          patch_no_cls=bool(cfg.MODEL.FREEZE_CLS_MASK), parts_distill=parts_distill,
+                          part_scale=cfg.MODEL.FREEZE_PART_SCALE,
+                          part_scale_lr=cfg.MODEL.FREEZE_PART_SCALE_LR,
 
                           **kwargs)
 

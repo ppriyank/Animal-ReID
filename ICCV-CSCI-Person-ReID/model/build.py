@@ -7,7 +7,8 @@ from .dino_v2 import (dinov2_giant_patch14_reg4_cloth, dinov2_large_patch14_reg4
 from .eva_cloth_vid import eva02_brute_3D
 
 from .ez_eval_cloth_vid import ez_eva02_vid
-from .ez_eva_custom import * 
+from .ez_eva_custom import *
+from .zoom_reid import zoom_reid
 
 __factory = {
     'eva02_meta_b_meta': eva02_base_patch16_clip_224_meta,
@@ -23,7 +24,8 @@ __factory = {
     'dinov3_b_cloth': dinov3_base_patch16_cloth,
     'dinov3_s_cloth': dinov3_small_patch16_cloth,
 
-    'dinov3_l_parts': dinov3_large_patch16_parts, 
+    'dinov3_l_parts': dinov3_large_patch16_parts,
+    'zoom_reid': zoom_reid,   # light student on the global image + teacher part crops (model/zoom_reid.py)
 
     'dinov2_g_cloth': dinov2_giant_patch14_reg4_cloth,
     'dinov2_l_cloth': dinov2_large_patch14_reg4_cloth,
@@ -54,7 +56,7 @@ __factory = {
 
 }
 
-def build_model(config,num_classes,cloth_num):
+def build_model(config, num_classes, cloth_num, **args):
     model_type = config.MODEL.TYPE
     # config.MODEL.NAME :: 'eva02_l_cloth' , model_type == False
     pretrained = True 
@@ -70,9 +72,9 @@ def build_model(config,num_classes,cloth_num):
         kwargs = dict(tim_dim=config.MODEL.TIM_DIM, e2e_train=config.TRAIN.E2E, joint=config.MODEL.Joint, spatial_avg=config.MODEL.SPATIAL_AVG, temporal_avg=config.MODEL.TEMPORAL_AVG)
         model = __factory[config.MODEL.NAME](config=config, pretrained=pretrained, num_classes=num_classes, cloth=cloth_num, cloth_xishu=config.MODEL.CLOTH_XISHU, **kwargs)
     elif 'dinov' in config.MODEL.NAME:
-        model = __factory[config.MODEL.NAME](config=config, pretrained=pretrained, num_classes=num_classes,cloth=cloth_num,cloth_xishu=config.MODEL.CLOTH_XISHU, spatial_avg=config.MODEL.SPATIAL_AVG, use_loRA=config.MODEL.LORA)
+        model = __factory[config.MODEL.NAME](config=config, pretrained=pretrained, num_classes=num_classes,cloth=cloth_num,cloth_xishu=config.MODEL.CLOTH_XISHU, spatial_avg=config.MODEL.SPATIAL_AVG, use_loRA=config.MODEL.LORA, **args)
     elif model_type == 'eva02_meta_cloth':
-        model = __factory[config.MODEL.NAME](config=config, pretrained=pretrained, num_classes=num_classes, meta_dims=config.MODEL.META_DIMS,cloth=cloth_num,cloth_xishu=config.MODEL.CLOTH_XISHU)
+        model = __factory[config.MODEL.NAME](config=config, pretrained=pretrained, num_classes=num_classes, meta_dims=config.MODEL.META_DIMS,cloth=cloth_num,cloth_xishu=config.MODEL.CLOTH_XISHU, **args)
     else:
         model = __factory[config.MODEL.NAME](config=config, pretrained=pretrained, num_classes=num_classes,cloth=cloth_num,cloth_xishu=config.MODEL.CLOTH_XISHU, spatial_avg=config.MODEL.SPATIAL_AVG)
     return model
