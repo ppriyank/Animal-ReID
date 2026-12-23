@@ -314,8 +314,12 @@ class DinoV3(nn.Module):
             else:
                 x = out
 
+        x = self.final_norm(x)
         if self.return_atten:
-            return self.norm(x), Atten
+            return x, Atten
+        return x
+
+    def final_norm(self, x):
         return self.norm(x)
 
     def forward_head(self, x, pre_logits: bool = False):
@@ -449,7 +453,7 @@ class DinoV3_Parts(DinoV3):
         assert part_scale is not None or part_scale_lr is None, \
             "MODEL.PART_SCALE_LR learns the part weight from MODEL.PART_SCALE: set it to a number, not None"
         part_names = list(dict.fromkeys(Parts))  # drop duplicates, keep order: same as ImageDataset_Parts
-        super().__init__(new_params=['Parts', 'reid_part_scale'], return_atten=True,
+        super().__init__(new_params=['Parts', 'reid_part_scale', 'parts_norm'], return_atten=True,
                          num_head_tokens=len(part_names), **kwargs)
         # weight of the part term: None (no parts), a fixed number, or a parameter learned from it (part_scale_lr set)
         self.part_scale_lr = part_scale_lr
@@ -464,6 +468,7 @@ class DinoV3_Parts(DinoV3):
         trunc_normal_(self.Parts, std=.02)
         self.Parts_score = nn.Parameter(torch.zeros(self.num_parts))   # 0 logits = score 0.5 = equal weights
         self.Parts_presence = nn.ModuleList([nn.Linear(self.embed_dim, 1) for _ in range(self.num_parts)])
+        self.parts_norm = nn.ModuleList([nn.LayerNorm(self.embed_dim) for _ in range(self.num_parts)])  # one per part token
 
         # only the last top_k_atten blocks return their (prefix-row) attention
         self.top_k_atten = max(1, min(top_k_atten, len(self.blocks)))
@@ -522,6 +527,17 @@ class DinoV3_Parts(DinoV3):
             L = torch.logsumexp(L.float(), dim=0) - math.log(L.shape[0])  # B, P, HW: log mean over blocks
         # return rearrange(L, "B P (H W) -> B P H W", H=H, W=W)
         return rearrange(L, "... (H W) -> ... H W", H=H, W=W)
+
+    def load_pretrained_dinov3(self, hf_hub_id: str):
+        super().load_pretrained_dinov3(hf_hub_id)
+        for ln in self.parts_norm:   # not in the hub checkpoint: start from its final norm
+            ln.load_state_dict(self.norm.state_dict())
+
+    def final_norm(self, x):
+        """self.norm on cls / registers / patches, parts_norm[p] (instead of self.norm) on part token p."""
+        ps, npt = self.part_start, self.num_prefix_tokens
+        parts = torch.stack([ln(x[:, ps + p]) for p, ln in enumerate(self.parts_norm)], dim=1)
+        return torch.cat([self.norm(x[:, :ps]), parts, self.norm(x[:, npt:])], dim=1)
 
     def forward_part_heads(self, x):
         """Part features B x P x D: the part tokens, through the same fc_norm / head_drop as the cls feature."""
@@ -602,7 +618,7 @@ class DinoV3_Parts_LoRA(DinoV3_Parts):
         part tokens, presence classifiers and part scores trained too, forward is DinoV3_Parts.forward.
         The checkpoint (incl. lora_A / lora_B) loads into the ReID fine-tuning model as long as LORA_RANK and
         LORA_MLP match."""
-    TRAINABLE = DinoV3_LoRA.TRAINABLE   # name prefixes trained besides LoRA
+    TRAINABLE = DinoV3_LoRA.TRAINABLE + ('parts_norm.',)   # name prefixes trained besides LoRA
     PART_PARAMS = ('Parts',)            # Parts, Parts_score, Parts_presence.*
 
     def __init__(self, lora_rank=8, lora_alpha=16, lora_dropout=0.0, lora_mlp=False, qkv_bias=False, specific_parts=None,
@@ -759,7 +775,7 @@ class DinoV3_Parts_LoRA_Freeze(DinoV3_Parts):
         self.reid_proj_cls = ReIDProj(self.embed_dim)
         self.reid_proj_parts = nn.ModuleList([ReIDProj(self.embed_dim) for _ in self.keep_parts])
 
-        trainable = ('cls_token', 'norm.', 'reid_', 'head.') + (('reg_token',) if train_reg else ())
+        trainable = ('cls_token', 'norm.', 'parts_norm.', 'reid_', 'head.') + (('reg_token',) if train_reg else ())
         for name, param in self.named_parameters():
             param.requires_grad = name.startswith(trainable)
         if self.reid_part_scale is None:   # no part term: the part projections are not used, keep them frozen

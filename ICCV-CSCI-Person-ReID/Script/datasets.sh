@@ -17,8 +17,8 @@ declare -A REID_PARTS=(
 # Datasets the part-based stage-2 runs train on (TRAIN_LORA, TRAIN_LORA_DISTILL, TRAIN_PARTS_ZOOM,
 # TRAIN_LORA_PART_ERASE), in this order; each needs an entry in REID_PARTS
 REID_DATASETS=("iPanda-50" "Amur-Tigers" "GZCD" "ELPephants")
-# REID_DATASETS=("SealID_full" "Shark-Whale")
-# REID_DATASETS=("Pigeons")
+REID_DATASETS=("iPanda-50" "Amur-Tigers" "GZCD" "ELPephants" "SealID_full" "Shark-Whale" "Pigeons")
+
 
 # Datasets of the baseline ReID runs (TRAIN_BASELINE_REID; no parts)
 BASELINE_DATASETS=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")

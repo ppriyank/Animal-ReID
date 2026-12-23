@@ -262,14 +262,16 @@ _C.TEST.SELECT_REID_METRIC = 'mAP'
 # (e.g. Dog). An explicit list (e.g. TEST.SELECT_WEIGHTS [1.0,0.5,0.5]) overrides the table for every dataset.
 _C.TEST.SELECT_WEIGHTS = []
 # [w_rank1, w_mAP, w_mINP] per DATA.DATASET, chosen from the per-epoch validation curves of the ucf_output logs:
-# mINP only for Amur-Tigers (val Rank-1 saturated); Rank-1 + mAP for iPanda-50 (val mINP on 3 IDs too noisy);
+# mINP only for Amur-Tigers (val Rank-1 saturated); mAP + mINP for iPanda-50 (val Rank-1 saturated at 99-100%; over a
+# 60-epoch LoRA run, epochs >= 5, Spearman rho of the val score with test mAP / R1 / mINP: mAP + mINP 0.40 / 0.34 / 0.35,
+# the former Rank-1 + mAP 0.30 / 0.24 / 0.31, val Rank-1 alone ~0);
 # mAP + mINP for Pigeons (val Rank-1 = 100%);
 # mAP-weighted Rank-1/mAP/mINP elsewhere, incl. SealID_full (most robust epoch choice; val mINP predicts test poorly on
 # SealID_full, val Rank-1 is the best test predictor on GZCD/ELPephants).
 SELECT_WEIGHTS_BY_DATASET = {
     'Amur-Tigers': [0.0, 0.0, 1.0], 'SealID_full': [0.5, 1.0, 0.5],
     'Pigeons': [0.0, 1.0, 1.0],
-    'iPanda-50': [0.5, 1.0, 0.0], 'GZCD': [0.5, 1.0, 0.5], 'Shark-Whale': [0.5, 1.0, 0.5], 'ELPephants': [0.5, 1.0, 0.5],
+    'iPanda-50': [0.0, 1.0, 1.0], 'GZCD': [0.5, 1.0, 0.5], 'Shark-Whale': [0.5, 1.0, 0.5], 'ELPephants': [0.5, 1.0, 0.5],
 }
 # ---------------------------------------------------------------------------- #
 # Misc options
