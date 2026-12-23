@@ -262,13 +262,14 @@ _C.TEST.SELECT_REID_METRIC = 'mAP'
 # (e.g. Dog). An explicit list (e.g. TEST.SELECT_WEIGHTS [1.0,0.5,0.5]) overrides the table for every dataset.
 _C.TEST.SELECT_WEIGHTS = []
 # [w_rank1, w_mAP, w_mINP] per DATA.DATASET, chosen from the per-epoch validation curves of the ucf_output logs:
-# mINP only for Amur-Tigers (val Rank-1 saturated); mAP + mINP for Pigeons (val Rank-1 = 100%);
+# mINP only for Amur-Tigers (val Rank-1 saturated); Rank-1 + mAP for iPanda-50 (val mINP on 3 IDs too noisy);
+# mAP + mINP for Pigeons (val Rank-1 = 100%);
 # mAP-weighted Rank-1/mAP/mINP elsewhere, incl. SealID_full (most robust epoch choice; val mINP predicts test poorly on
 # SealID_full, val Rank-1 is the best test predictor on GZCD/ELPephants).
 SELECT_WEIGHTS_BY_DATASET = {
     'Amur-Tigers': [0.0, 0.0, 1.0], 'SealID_full': [0.5, 1.0, 0.5],
     'Pigeons': [0.0, 1.0, 1.0],
-    'iPanda-50': [0.5, 1.0, 0.5], 'GZCD': [0.5, 1.0, 0.5], 'Shark-Whale': [0.5, 1.0, 0.5], 'ELPephants': [0.5, 1.0, 0.5],
+    'iPanda-50': [0.5, 1.0, 0.0], 'GZCD': [0.5, 1.0, 0.5], 'Shark-Whale': [0.5, 1.0, 0.5], 'ELPephants': [0.5, 1.0, 0.5],
 }
 # ---------------------------------------------------------------------------- #
 # Misc options
@@ -301,10 +302,11 @@ _C.MODEL.LORA_TRAIN_NORMS = False
 _C.MODEL.LORA_MERGE_INIT = False
 _C.MODEL.LORA_MERGE_ALPHA = 0.0
 # dinov3_l_parts part pretraining (Animal_Parts, train_w_parts) without overwriting the DINOv3 features: the backbone
-# weights stay frozen; trained are LoRA on attention qkv / proj AND the MLP fc1 / fc2 (LORA_RANK / LORA_ALPHA), every
-# LayerNorm, cls / register tokens, the part tokens, part presence classifiers, part scores and the head
-# (= LoRA+MLP+Norm + the part parameters). Pass it to the stage-1 EVAL too (the checkpoint has LoRA weights); the ReID
-# fine-tuning (MODEL.LORA) must use the same LORA_RANK with LORA_MLP True to load them.
+# weights stay frozen; trained are LoRA on attention qkv / proj (+ the MLP fc1 / fc2 with LORA_MLP; LORA_RANK /
+# LORA_ALPHA), (with LORA_TRAIN_NORMS) every LayerNorm, cls / register tokens, the part tokens, part presence
+# classifiers, part scores and the head (with LORA_MLP True LORA_TRAIN_NORMS True: LoRA+MLP+Norm + the part parameters;
+# not implied by PARTS_PEFT, pass them). Pass the same options to the stage-1 EVAL too (the checkpoint has LoRA
+# weights); the ReID fine-tuning (MODEL.LORA) must use the same LORA_RANK / LORA_MLP to load them.
 _C.MODEL.PARTS_PEFT = False
 
 
@@ -355,17 +357,18 @@ _C.MODEL.FREEZE_TRAIN_REG = False
 # FREEZE_CLS_MASK (PARTS_FREEZE only): masked self-attention, the patch tokens attend to the patches, registers and
 # part tokens (not to cls; with FREEZE_TRAIN_REG not to the registers either); cls still attends to every token.
 _C.MODEL.FREEZE_CLS_MASK = False
-# FREEZE_PART_SCALE (PARTS_FREEZE only): weight of the part term of the ReID feature,
-# feature = normalize(proj(cls)) + FREEZE_PART_SCALE * presence-weighted mean of the normalized projected parts.
-# 1.0 = the parts added as they are (default); None = no part term, the cls feature alone (the part projections are
-# then frozen); another weight as a decimal, e.g. 0.5 (yacs rejects an int such as 1 or 0 for this float key).
-# FREEZE_PART_SCALE_LR: None = that weight is fixed (default); a number = it is learned (parameter reid_part_scale,
-# starting at FREEZE_PART_SCALE, not weight-decayed) with LR FREEZE_PART_SCALE_LR x SOLVER.BASE_LR. AdamW moves a
+# PART_SCALE (every part model: DinoV3_Parts, PARTS_PEFT / LoRA, PARTS_DISTILL, PARTS_FREEZE): weight of the part term
+# of the ReID feature, feature = cls + PART_SCALE * presence-gated mean of the part features (no normalisation).
+# 1.0 = the parts added as they are (default, the Dec-20 fusion); None = no part term, the cls feature alone (with
+# PARTS_FREEZE the part projections are then frozen); another weight as a decimal, e.g. 0.5 (yacs rejects an int
+# such as 1 or 0 for this float key).
+# PART_SCALE_LR: None = that weight is fixed (default); a number = it is learned (parameter reid_part_scale,
+# starting at PART_SCALE, not weight-decayed) with LR PART_SCALE_LR x SOLVER.BASE_LR. AdamW moves a
 # parameter by about one LR per step and a B8/K2 stage-2 run has ~5k (Amur-Tigers, ELPephants, SealID_full) to ~15k
 # (iPanda-50) steps of a 1e-4 -> 1e-5 cosine: at x1 it could move by at most ~0.3-0.8, hence x10 to learn it from 0.
-# Learned from 0 (training starts from the cls feature): FREEZE_PART_SCALE 0.0 FREEZE_PART_SCALE_LR 10.0.
-_C.MODEL.FREEZE_PART_SCALE = 1.0
-_C.MODEL.FREEZE_PART_SCALE_LR = None
+# Learned from 0 (training starts from the cls feature): PART_SCALE 0.0 PART_SCALE_LR 10.0.
+_C.MODEL.PART_SCALE = 1.0
+_C.MODEL.PART_SCALE_LR = None
 
 # ---- Localize, then zoom in (MODEL.NAME zoom_reid) and part erasing (any model) ----
 # ZOOM_ONLINE: a frozen part-pretrained teacher (a MODEL.PARTS_PEFT checkpoint, train_distill.py --teacher-opts) makes the

@@ -343,10 +343,8 @@ class TeacherViews:
         if train and self.view_re is not None:                                   # random erasing, per view, after the views
             views = self.erase_views(views)
 
-        self.viz_left = 4
-        self.save_viz(x, boxes, crop_boxes, presence, views)
-        import pdb
-        pdb.set_trace()
+        # self.viz_left = 4
+        # self.save_viz(x, boxes, crop_boxes, presence, views)
                         
                 
         if train:

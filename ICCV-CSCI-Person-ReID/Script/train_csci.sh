@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=C_20
+#SBATCH --job-name=C_22
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem80
+#SBATCH -C gmem48
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
@@ -93,6 +93,7 @@ echo "Global batch $((BATCH*NUM_GPU)) ($BATCH x $NUM_GPU GPUs) -> BASE_LR $LR, w
 
 items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
 items=("iPanda-50" "Amur-Tigers" "GZCD" "ELPephants")
+items=("SealID_full" "Shark-Whale" "Pigeons")
 LOG=50
 
 # items=("Dog")

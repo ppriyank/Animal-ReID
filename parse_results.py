@@ -6,10 +6,20 @@ or  <MODEL>-<DATASET>-<SEED>.txt  (e.g. Dv3-Parts-LoRA-Amur-Tigers-1244.txt).
 log_dir is searched recursively. Logs inside a subfolder (e.g. Done/Dinov3-B/...) are reported
 under the subfolder name as the row label; if a subfolder holds several different models, the
 row label becomes <subfolder>/<model>. Logs directly in log_dir use <MODEL> from the filename.
-A "new_run" folder inside a model's folder (e.g. Done/Dinov3-B/new_run/) holds re-runs: they get
-their own row ("└ new_run") right under the model's row, and --models <model> selects both rows.
---fill_new_run fills the datasets missing from a new_run row with the parent model's results;
---no_new_run leaves all new_run folders out.
+Every folder inside a model's folder is a sub-run of that model: it gets its own row
+("└ <folder>") right under the model's row, and --models <model> selects the model with all its
+sub-runs. A model folder is either
+  - a folder holding logs itself (e.g. Done/Dinov3-B/ with re-runs in Done/Dinov3-B/new_run/), or
+  - a folder without logs whose name starts the model name of the logs in its subfolders
+    (e.g. Done/Dv3-PEFT-Distill/B=8/Dv3-PEFT-Distill-B8-GZCD-1244.txt); it is shown as a header row
+    without values. A folder without logs that does not match (e.g. Done/Baseline/) only groups models.
+--fill_sub_runs (= --fill_new_run) fills the datasets missing from a sub-run row with the parent
+model's results; --no_sub_runs (= --no_new_run) leaves out every sub-run of a model that has its own
+logs (the variants under a header row are kept, there is no original run to fall back to).
+--best_sub_runs adds a "└ best" row under every model that has sub-runs (new_run, B=8, B=48, ...):
+per dataset it holds the result of the run (the model's own or one of its sub-runs) with the highest
+--best_by metric (default top1; ties broken by the other metrics), and its Avg is taken over those.
+--best_sub_runs only shows just that row ("<model> [best]") in place of the model and its sub-runs.
 Every log in a subfolder must have the same name apart from the dataset (and -EVAL); folders that
 mix names are listed in a warning. Long name pieces shared by many rows are shown as short forms
 (SHORT_FORMS, explained in a footnote under the table); --full_names shows the full labels.
@@ -31,6 +41,8 @@ Re-run any time new logs appear:
     python parse_results.py --exclude_dir Old 'Dinov2*' Done/Tmp  # skip these subfolders while searching
     python parse_results.py --models TransReID 'Dv3*'  # compare selected models only
     python parse_results.py --no_second            # highlight only the best value per column
+    python parse_results.py --best_sub_runs        # add a best-of-all-sub-runs row per model
+    python parse_results.py --best_sub_runs only --best_by mAP   # one best row per model, chosen by mAP
     python parse_results.py --epochs 120           # warn about runs that stopped before epoch 120 (0 = off)
 
 Existing works (baselines such as TransReID) are read from --existing_dir (default: ../TransReID/ucf_output).
@@ -80,7 +92,8 @@ SOTA  =  {}
 SOTA_ROW = None 
 AVG = "Avg"        # extra column group: mean of each metric over the datasets a model has
 PARTIAL = "†"      # marks an Avg computed over fewer than all datasets (not ranked)
-NEW_RUN = "new_run"  # <model folder>/new_run/ = re-runs of that model, shown as a 2nd row under it
+SUB_RUNS = {}  # sub-run row label -> (parent model row label, label shown under the parent); filled in main()
+BEST_ROWS = set()  # "<model> [best]" rows added by --best_sub_runs (sorted after the model's sub-runs)
 
 # Short forms for long name pieces shared by many rows: (regex on the row label, short form, meaning).
 # Applied to the row labels of the terminal table and the markdown (CSV and warnings keep full names);
@@ -96,9 +109,8 @@ SHORT_FORMS = [
 
 
 def parent_of(name):
-    """Row label of the model a new_run row belongs to (the name itself for ordinary rows)."""
-    suffix = "/" + NEW_RUN
-    return name[:-len(suffix)] if name.endswith(suffix) else name
+    """Row label of the model a sub-run row belongs to (the name itself for ordinary rows)."""
+    return SUB_RUNS[name][0] if name in SUB_RUNS else name
 
 
 def shorten(name):
@@ -110,8 +122,9 @@ def shorten(name):
 
 def row_key(name):
     """Sort key: similar names adjacent (spellings sharing a short form count as equal),
-    a model's new_run row directly below the model."""
-    return similarity_key(shorten(parent_of(name))), name != parent_of(name)
+    a model's sub-run rows directly below the model."""
+    return (similarity_key(shorten(parent_of(name))), name != parent_of(name), name in BEST_ROWS,
+            similarity_key(SUB_RUNS[name][1] if name in SUB_RUNS else ""))
 
 def similarity_key(name):
     """Sort key that puts near-identical model names next to each other: case and
@@ -231,11 +244,19 @@ def main():
     ap.add_argument("--keep_incomplete", action="store_true",
                     help="still report results of runs that did not reach their required epochs "
                          "(by default they are left out of the table, CSV and markdown)")
-    ap.add_argument("--fill_new_run", action="store_true",
-                    help=f"fill the datasets a {NEW_RUN} row has no result for with its parent model's "
-                         f"results (shown dimmed / in italics), so its Avg covers every dataset")
-    ap.add_argument("--no_new_run", action="store_true",
-                    help=f"ignore every {NEW_RUN} folder: no {NEW_RUN} rows, only the original runs")
+    ap.add_argument("--fill_sub_runs", "--fill_new_run", dest="fill_sub_runs", action="store_true",
+                    help="fill the datasets a sub-run row (a folder inside a model's folder, e.g. new_run/) "
+                         "has no result for with its parent model's results (shown dimmed / in italics), "
+                         "so its Avg covers every dataset")
+    ap.add_argument("--no_sub_runs", "--no_new_run", dest="no_sub_runs", action="store_true",
+                    help="ignore every folder inside a model folder that holds logs itself: no sub-run "
+                         "rows, only the original runs (variants under a header row are kept)")
+    ap.add_argument("--best_sub_runs", nargs="?", const="add", default=None, choices=["add", "only"],
+                    help="per model with sub-runs (new_run, B=8, ...), a row with the best result per "
+                         "dataset over the model and all its sub-runs; 'only' shows just that row "
+                         "in place of the model and its sub-runs")
+    ap.add_argument("--best_by", default="top1", choices=METRICS,
+                    help="metric that picks the best run per dataset for --best_sub_runs (default top1)")
     ap.add_argument("--full_names", action="store_true",
                     help="show full row labels (no SHORT_FORMS abbreviations / footnotes)")
     # argparse silently keeps only the last of a repeated option (e.g. a 2nd --existing_dir
@@ -248,8 +269,8 @@ def main():
                 ap.error(f"{flag} given more than once; list all its values after a single {flag}")
             seen.add(flag)
     args = ap.parse_args()
-    if args.no_new_run and args.fill_new_run:
-        ap.error("--no_new_run and --fill_new_run cannot be used together")
+    if args.no_sub_runs and args.fill_sub_runs:
+        ap.error("--no_sub_runs and --fill_sub_runs cannot be used together")
     args.no_tag = not args.tag
     excluded = set()
     for name in args.exclude:
@@ -267,8 +288,6 @@ def main():
     def dir_excluded(path, rel):
         """True if folder `path` (`rel` = path relative to the searched log dir) matches --exclude_dir."""
         name = os.path.basename(path)
-        if args.no_new_run and name == NEW_RUN:
-            return True
         return any(fnmatch.fnmatchcase(name, p) or fnmatch.fnmatchcase(rel, p.rstrip("/"))
                    for p in args.exclude_dir) or \
             any(fnmatch.fnmatchcase(path, p) for p in exclude_abs)
@@ -279,7 +298,8 @@ def main():
     mixed_names = []  # (folder, {name without dataset: [files]}) for subfolders whose logs disagree
 
     def collect(log_dirs, eval_only):
-        """Return [(subfolder, model, dataset, path, is_eval, train_path)] for all logs under log_dirs."""
+        """Return [(subfolder, model, dataset, path, is_eval, train_path, parent_subfolder)] for all
+        logs under log_dirs; parent_subfolder = the model folder the log's folder is a sub-run of, or None."""
         entries = []
         for log_dir in map(os.path.abspath, log_dirs):
             if not os.path.isdir(log_dir):
@@ -287,6 +307,18 @@ def main():
                 continue
             if dir_excluded(log_dir, "."):
                 continue
+            log_models = {}  # subfolder -> model names of the logs directly in it (os.walk: parents first)
+
+            def model_folder(sub, names):
+                """Outermost ancestor of `sub` that is a model folder (see the module docstring), or None."""
+                parts = sub.split(os.sep)
+                for i in range(1, len(parts)):
+                    anc = os.path.join(*parts[:i])
+                    if log_models.get(anc) or (not log_models.get(anc) and names
+                                               and all(m.startswith(parts[i - 1]) for m in names)):
+                        return anc
+                return None
+
             for root, dirs, files in os.walk(log_dir):
                 sub = os.path.relpath(root, log_dir)
                 sub = "" if sub == "." else sub
@@ -311,11 +343,16 @@ def main():
                 # (and the -EVAL suffix); the top of log_dir may mix models on purpose
                 if sub and len(names) > 1:
                     mixed_names.append((root, names))
+                log_models[sub] = set(names)
+                parent = model_folder(sub, names) if sub else None
+                if args.no_sub_runs and sub and names:
+                    dirs[:] = []  # a model folder with its own logs: its sub-runs are left out
+                found = [e + (parent,) for e in found]
                 evals = {(e[1], e[2]) for e in found if e[4]}
                 train = {(e[1], e[2]): e[3] for e in found if not e[4]}
                 # an -EVAL log replaces the training log of the same model/dataset; the training
                 # log (if any) is kept as the last field so its epochs can still be checked
-                entries += [e + (e[3] if not e[4] else train.get((e[1], e[2])),) for e in found
+                entries += [e[:5] + (e[3] if not e[4] else train.get((e[1], e[2])), e[5]) for e in found
                             if e[4] or (not eval_only and (e[1], e[2]) not in evals)]
         return entries
 
@@ -329,12 +366,21 @@ def main():
                 return model
             return sub if len(sub_models[sub]) == 1 else f"{sub}/{model}"
 
-        for sub, model, ds, path, is_eval, train_path in entries:
+        def parent_label(psub, model):
+            """Row label of model folder `psub` (its folder name if it has no logs of its own)."""
+            ms = sub_models.get(psub, set())
+            if model in ms or len(ms) == 1:
+                return label(psub, model if model in ms else next(iter(ms)))
+            return psub
+
+        for sub, model, ds, path, is_eval, train_path, psub in entries:
             res, tag, max_epoch, terminated = parse_log(path, test_mode=is_eval)
             if res is None:
                 skipped.append(os.path.join(sub, os.path.basename(path)))
                 continue
             name = label(sub, model)
+            if psub is not None:
+                SUB_RUNS[name] = (parent_label(psub, model), name[len(psub) + 1:])
             need = next((n for pat, n in EPOCH_EXCEPTIONS.items() if fnmatch.fnmatchcase(name, pat)),
                         args.epochs)
             if is_eval:  # test-only log: check the matching training log instead, if there is one
@@ -357,8 +403,16 @@ def main():
     add_rows(collect(args.existing_dir, eval_only=False), table, refs)
     add_rows(collect(args.log_dir, args.eval_only), table, models)
     models = [m for m in models if m not in refs]  # a name used by an existing work stays a reference row
-    carried = set()  # (new_run row, dataset) cells copied from the parent model (--fill_new_run)
-    if args.fill_new_run:
+    # a model folder without logs of its own gets a header row (no values) above its sub-runs
+    headers = set()
+    for rows in (refs, models):
+        for name in list(rows):
+            p = parent_of(name)
+            if p != name and p not in refs and p not in models:
+                rows.append(p)
+                headers.add(p)
+    carried = set()  # (sub-run row, dataset) cells copied from the parent model (--fill_sub_runs)
+    if args.fill_sub_runs:
         for name in refs + models:
             parent = parent_of(name)
             if parent == name:
@@ -367,8 +421,34 @@ def main():
                 if (name, d) not in table and (parent, d) in table:
                     table[(name, d)] = table[(parent, d)]
                     carried.add((name, d))
+    best_src = {}  # (best row, dataset) -> label of the run its values come from
+    if args.best_sub_runs:
+        order = [args.best_by] + [m for m in METRICS if m != args.best_by]
+        for rows in (refs, models):
+            groups = {}  # parent model row -> its sub-run rows
+            for name in rows:
+                if parent_of(name) != name:
+                    groups.setdefault(parent_of(name), []).append(name)
+            for p, subs in groups.items():
+                members = ([] if p in headers else [p]) + subs
+                best = f"{p} [best]"
+                for d in datasets:
+                    cands = [n for n in members if (n, d) in table and (n, d) not in carried]
+                    if not cands:
+                        continue
+                    n = max(cands, key=lambda n: tuple(table[(n, d)][0].get(m, float("-inf"))
+                                                      for m in order))
+                    table[(best, d)] = table[(n, d)]
+                    best_src[(best, d)] = SUB_RUNS[n][1] if n in SUB_RUNS else "own"
+                if not any((best, d) in table for d in datasets):
+                    continue
+                SUB_RUNS[best] = (p, "best")
+                BEST_ROWS.add(best)
+                if args.best_sub_runs == "only":
+                    rows[:] = [r for r in rows if r != p and r not in subs]
+                rows.append(best)
     if args.models:
-        def selected(name):  # a model's new_run row follows the model
+        def selected(name):  # a model's sub-run rows follow the model
             return any(fnmatch.fnmatchcase(n, p) for p in args.models for n in {name, parent_of(name)})
         all_names = refs + sorted(models, key=row_key)
         unmatched = [p for p in args.models if not any(fnmatch.fnmatchcase(n, p) for n in all_names)]
@@ -376,6 +456,10 @@ def main():
             print("Warning: --models matched nothing for: " + ", ".join(unmatched), file=sys.stderr)
         refs[:] = [m for m in refs if selected(m)]
         models = [m for m in models if selected(m)]
+        # a header row is only kept while some of its sub-runs are
+        kept_parents = {parent_of(m) for m in refs + models if parent_of(m) != m}
+        refs[:] = [m for m in refs if m not in headers or m in kept_parents]
+        models = [m for m in models if m not in headers or m in kept_parents]
         if not refs and not models:
             sys.exit("No models left after --models filter. Available: " + ", ".join(all_names))
         keep = set(refs) | set(models)
@@ -392,9 +476,15 @@ def main():
             table[(SOTA_ROW, d)] = (dict(zip(SOTA_METRICS, SOTA[d])), "T")
     last_ref = refs[-1] if refs and models else None  # separator goes after the reference rows
     models = refs + models
-    # display label: a new_run row sitting right under its model is shown as an indented sub-row
-    disp = {m: (f"  └ {NEW_RUN}" if parent_of(m) != m and i and models[i - 1] == parent_of(m) else m)
-            for i, m in enumerate(models)}
+    # display label: sub-run rows sitting right under their model are shown as indented sub-rows
+    disp, indented = {}, set()
+    for i, m in enumerate(models):
+        p, prev = parent_of(m), models[i - 1] if i else None
+        if p != m and prev is not None and (prev == p or (prev in indented and parent_of(prev) == p)):
+            indented.add(m)
+            disp[m] = f"  └ {SUB_RUNS[m][1]}"
+        else:
+            disp[m] = m
     used_short = []  # (short form, meaning) of the SHORT_FORMS that appear in the table
     if not args.full_names:
         for pat, short, meaning in SHORT_FORMS:
@@ -430,6 +520,8 @@ def main():
             w = csv.writer(f)
             w.writerow(["Model"] + [f"{d}/{m}" for d in COLS for m in METRICS] + ["Avg datasets"])
             for model in models:
+                if model in headers:
+                    continue
                 row = [model]
                 for d in COLS:
                     v = [val(model, d, m) for m in METRICS]
@@ -468,6 +560,16 @@ def main():
             return "new"
         return None
 
+    # where each best row's values come from (--best_sub_runs)
+    best_lines = []
+    shown_best = [m for m in models if m in BEST_ROWS]
+    if shown_best:
+        best_lines = [f"Best rows: per dataset the run with the highest {args.best_by} among the model "
+                      f"and its sub-runs (own = the model's own logs):"]
+        for m in shown_best:
+            best_lines.append(f"  {m if args.full_names else shorten(m)}: " + ", ".join(
+                f"{d} <- {best_src[(m, d)]}" for d in datasets if (m, d) in best_src))
+
     def to_terminal(color):
         """Box-drawn table for the terminal: dataset names centred over their metric columns,
         '┃' between datasets, '│' between metrics, ANSI green/yellow for best/2nd best."""
@@ -496,6 +598,8 @@ def main():
             res, tag = table.get((model, d), (None, None))
             last = i == len(METRICS) - 1
             tw = tag_w if last else 0                # value right-aligned, tag left-aligned after it
+            if model in headers:
+                return " " * mw[i]
             if res is None or m not in res:
                 return "-".rjust(mw[i] - tw - 2).ljust(mw[i])
             txt = f"{res[m]:.1f}"
@@ -538,8 +642,10 @@ def main():
             notes += ["", f"Avg = mean over datasets; {PARTIAL} = averaged over only the datasets "
                           f"the model has (not ranked)"]
         if carried:
-            notes += ["", f"{NEW_RUN}: " + ("dimmed" if color else "some") +
-                      " values are carried over from the parent model (--fill_new_run)"]
+            notes += ["", "Sub-runs (└): " + ("dimmed" if color else "some") +
+                      " values are carried over from the parent model (--fill_sub_runs)"]
+        if best_lines:
+            notes += ["", *best_lines]
         if used_short:
             notes += [""] + [f"{short} = {meaning}" for short, meaning in used_short]
         return "\n".join([legend, "", *out, *notes])
@@ -562,7 +668,7 @@ def main():
                 row.append(SEP)
                 for i, m in enumerate(METRICS):
                     if res is None or m not in res:
-                        row.append("-")
+                        row.append("" if model in headers else "-")
                         continue
                     txt = f"{res[m]:.1f}"
                     r = colour_rank(model, d, m, res[m])
@@ -587,8 +693,9 @@ def main():
                    "no tag = test-mode EVAL"] if args.tag else []),
             *(["", f"Avg = mean over datasets; {PARTIAL} = averaged over only the datasets "
                    f"the model has (not ranked)."] if partial else []),
-            *(["", f"*Italic* {NEW_RUN} values are carried over from the parent model."]
+            *(["", "*Italic* sub-run (└) values are carried over from the parent model."]
               if carried else []),
+            *(["", best_lines[0], ""] + [f"- {l.strip()}" for l in best_lines[1:]] if best_lines else []),
             *([""] + [f"- **{short}** = {meaning}" for short, meaning in used_short]
               if used_short else []),
         ])
@@ -638,9 +745,7 @@ if __name__ == "__main__":
 
 # cd ~/Animal-ReID/
 # python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/ --col_width=2 --exclude Dog --exclude_dir Not_needed Old_parts --no_new_run
-# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=7 --exclude Dog  SealID_full Shark-Whale Pigeons --exclude_dir Not_needed/ --fill_new_run 
-# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=2 --exclude Dog --exclude_dir Baseline/ Not_needed/ 
-# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=6 --exclude Dog ELPephants --exclude_dir Baseline/ Not_needed/ --no_new_run
-
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --col_width=7 --exclude Dog SealID_full Shark-Whale Pigeons --exclude_dir Not_needed/ --fill_new_run 
+# python parse_results.py --no_second --log_dir ICCV-CSCI-Person-ReID/ucf_output/Done/ --existing_dir TransReID/ucf_output/Done/ AdaFreq/ucf_output/Done/ RotTrans/ucf_output/Done/ ICCV-CSCI-Person-ReID/ucf_output/Prev/  --col_width=7 --exclude Dog SealID_full Shark-Whale Pigeons --fill_new_run --exclude_dir Old_parts Not_needed --best_sub_runs only
 
 

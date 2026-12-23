@@ -1,11 +1,11 @@
 #!/bin/bash
 
-#SBATCH --job-name=T_9
+#SBATCH --job-name=T_10
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem48
+#SBATCH -C gmem32
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=6G
 #SBATCH -c8
@@ -112,9 +112,9 @@ items=("Dog")
 LOG=10000
 
 
-items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
-items=("SealID_full")
-LOG=50
+# items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
+# items=("SealID_full")
+# LOG=50
 
 # ########## Train 
 for DATASET in "${items[@]}"; do

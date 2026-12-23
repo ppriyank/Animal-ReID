@@ -1,16 +1,16 @@
 #!/bin/bash
 
-#SBATCH --job-name=A_9
+#SBATCH --job-name=A_10
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
 
-#SBATCH -C gmem24
+#SBATCH -C gmem48
 #SBATCH --gres=gpu:2
 #SBATCH --mem-per-cpu=8G
 #SBATCH -c10
 #SBATCH --exclude=c4-3
-#SBATCH -p gpu --qos=day
+####SBATCH -p gpu --qos=day
 
 ####SBATCH -C gmemT48 --gres=gpu:turing:2
 ###SBATCH -p gpu --qos=short
@@ -94,8 +94,8 @@ items=("ELPephants")
 items=("Shark-Whale")
 LOG=50
 
-# items=("Dog")
-# LOG=10000
+items=("Dog")
+LOG=10000
 
 
 NAME_TAG='AdaFreq-ViT'

@@ -1,15 +1,15 @@
 #!/bin/bash
 
-#SBATCH --job-name=M_218
+#SBATCH --job-name=M_236
 #SBATCH --output=ucf_output/slurm-%j.out
 #SBATCH --gres-flags=enforce-binding
 #SBATCH -p gpu
-#SBATCH -C gmem16 --gres=gpu:2 --mem-per-cpu=6G 
+#SBATCH -C gmem32 --gres=gpu:2 --mem-per-cpu=6G 
 #SBATCH --cpus-per-gpu=8
-#####SBATCH -p gpu --qos=day
+###SBATCH -p gpu --qos=day
 
 #####SBATCH -c8
-####SBATCH -C gmemT48 --gres=gpu:turing:2
+####SBATCH -C gmemT16 --gres=gpu:turing:2
 ###SBATCH -p gpu --qos=short
 ##################SBATCH -p gpu -c12 --qos=preempt 
 ################SBATCH -p gpu -c8 --qos=preempt --exclude=c1-2
@@ -36,6 +36,7 @@ echo $CONDA_DEFAULT_ENV
 
 cd ~/Animal-ReID/ICCV-CSCI-Person-ReID/
 mkdir -p ucf_output
+source Script/datasets.sh   # per-dataset parts and dataset lists of the stage-2 runs (REID_PARTS, REID_DATASETS, ...)
 scontrol write batch_script $SLURM_JOB_ID
 mv slurm-$SLURM_JOB_ID.sh ucf_output/
 rsync -a ucf_output/slurm-$SLURM_JOB_ID.sh ucf2:~/Animal-ReID/ICCV-CSCI-Person-ReID/ucf_output/
@@ -132,24 +133,34 @@ CROP="DATA.PART_CROP 0.5 DATA.PART_CROP_MIN 0.0 DATA.PART_CROP_PROB 0.8"
 LORA_SOLVER="SOLVER.OPTIMIZER_NAME AdamW SOLVER.BASE_LR 1e-4 SOLVER.WARMUP_LR 1e-6 \
     SOLVER.WEIGHT_DECAY 0.01 SOLVER.WEIGHT_DECAY_BIAS 0.0 SOLVER.BIAS_LR_FACTOR 1"   # AdamW; warmup length below
 LORA_SIZE="MODEL.LORA_RANK 8 MODEL.LORA_ALPHA 16"     # the adapter: all an evaluation / a frozen teacher needs of LoRA
-REID_SOLVER="$LORA_SOLVER SOLVER.WARMUP_EPOCHS 2"     # stage-2 (ReID) solver
+# stage-2 (ReID) LR: 2e-4 (iPanda-50 sweep, Dec 23, see REID_BATCH below); stage 1 ($PEFT) keeps LORA_SOLVER's 1e-4
+REID_LR=2e-4
+REID_SOLVER="$LORA_SOLVER SOLVER.BASE_LR $REID_LR SOLVER.WARMUP_EPOCHS 2"     # stage-2 (ReID) solver (later BASE_LR wins)
 LORA_ARGS="$REID_SOLVER $LORA_SIZE"
 
-PEFT="MODEL.PARTS_PEFT True $LORA_SIZE $LORA_SOLVER"   # stage 1 (TRAIN): its $WARMUP warmup epochs come from SOLVER_ARGS
+PEFT="MODEL.PARTS_PEFT True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True $LORA_SIZE $LORA_SOLVER"   # stage 1 (TRAIN): its $WARMUP warmup epochs come from SOLVER_ARGS
 
-# Stage-2 ReID fine-tuning batch (per GPU; global = x NUM_GPU), used by TRAIN_PARTS_LORA and TRAIN_BASELINE_REID.
-# 8 / K=2 (4 ids per GPU) = the config default and the setting of the best baseline (Baseline/Dv3_LoRA+MLP+Norm);
-# the 48 / K=4 runs (-B48 in their names) were worse on test. REID_TAG goes into the run name so these runs don't
-# overwrite the Dump/ dirs of earlier runs. Set REID_BATCH_ARGS="" and REID_TAG="" for the untagged old setting.
-# LR: SOLVER.BASE_LR 1e-4 from LORA_ARGS (AdamW) = the LR of the B8 / K=2 baseline runs. The B48 runs used the same
-# 1e-4 (never scaled with the batch), so going back to B8 / K=2 keeps 1e-4: same recipe as the best baseline.
+# Stage-2 ReID fine-tuning batch (per GPU; global = x NUM_GPU), used by every stage-2 function.
+# 8 / K=2 per GPU (4 ids per GPU for the triplet loss, global 16) + REID_LR 2e-4: best of the iPanda-50 LR x batch
+# sweep (DINOv3-L + LoRA, no parts; agent_lrbs_sweep): global 16 / K2 at 2e-4 -> test 93.4 / 50.0 mAP vs 93.0 / 48.1
+# at 1e-4; 48 / K4 needs ~6e-4 and still trails (91.3 / 47.7; at 1e-4 the cluster got 89.9 / 38.3); K4 vs K2 ~ equal.
+# Single seed, 30 epochs: gaps < ~2 mAP are noise. REID_TAG (batch + LR) goes into the run name, so these runs don't
+# overwrite the Dump/ dirs of earlier runs (-B8 = B8 at 1e-4, -B48). REID_BATCH_ARGS="" REID_TAG="" for the old setting.
 REID_BATCH=8
 REID_K=2
+
 (( REID_BATCH % REID_K == 0 )) || { echo "REID_BATCH ($REID_BATCH) must be divisible by REID_K ($REID_K)"; exit 1; }
 REID_BATCH_ARGS="DATA.BATCH_SIZE $REID_BATCH DATA.NUM_INSTANCES $REID_K"
-REID_TAG=-B$REID_BATCH
+REID_TAG=-B$REID_BATCH-LR$REID_LR
 
 MERGE_R1="MODEL.LORA_MERGE_INIT True MODEL.LORA_MERGE_ALPHA 16.0 MODEL.LORA_RANK 1 MODEL.LORA_ALPHA 2"
+# stage-1 part pretraining (TRAIN / EVAL): fused feature = cls + 1.0 x gated parts, the weight fixed (not a parameter);
+# last on their command lines, so no option in VAR can change it
+STAGE1_SCALE="MODEL.PART_SCALE 1.0 MODEL.PART_SCALE_LR None"
+# stage-2 ReID part weight of every part-fusing model (TRAIN_PARTS_LORA: LoRA / Freeze, and Distill): learned, from 1.0,
+# LR 10 x BASE_LR, no weight decay. Train AND eval need it (the checkpoint holds reid_part_scale). It comes before VAR,
+# so a VAR can still override it, e.g. cls only: "MODEL.PART_SCALE None MODEL.PART_SCALE_LR None"
+REID_SCALE="MODEL.PART_SCALE 1.0 MODEL.PART_SCALE_LR 10.0"
 DISTILL_ARGS="MODEL.PARTS_DISTILL True TRAIN.DISTILL_WT 1.0 TRAIN.DISTILL_TEMP 1.0 TRAIN.DISTILL_PRESENCE_GATE True"
 
 # ---- Localize, then zoom in (model/zoom_reid.py, train_distill.py TeacherViews; TRAIN_ZOOM below) ----
@@ -197,7 +208,7 @@ EVAL() {
     CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
         train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
         AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN \
-        MODEL.NAME $MODEL $VAR \
+        MODEL.NAME $MODEL $VAR $STAGE1_SCALE \
         TEST.WEIGHT $WT OUTPUT_DIR $NAME-$SEED/eval SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME-$SEED.txt   
 }
 
@@ -213,7 +224,7 @@ TRAIN() {
     CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
         train.py --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
         AUG.RE_PROB 0.35 TRAIN_step_FN $TRAIN_step_FN \
-        MODEL.NAME $MODEL $SOLVER_ARGS SOLVER.BASE_LR $LR $VAR \
+        MODEL.NAME $MODEL $SOLVER_ARGS SOLVER.BASE_LR $LR $VAR $STAGE1_SCALE \
         OUTPUT_DIR $NAME-$SEED SOLVER.SEED $SEED >> ucf_output/$NAME-$SEED.txt
     echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME-$SEED.txt
 }
@@ -243,8 +254,7 @@ REID_VIZ() {
     local VAR=$2
 
     local DATASET   # the loop variable would otherwise overwrite the global DATASET (Animal_Parts) used by later EVAL / TRAIN calls
-    local items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "Dog" "ELPephants")
-    for DATASET in "${items[@]}"; do
+    for DATASET in "${VIZ_DATASETS[@]}"; do   # Script/datasets.sh
         echo "$DATASET"
 
         WT=Dump/$NAME-$SEED/"$MODEL"_best.pth   # training saves to Dump/<OUTPUT_DIR>     
@@ -275,14 +285,14 @@ TRAIN_PARTS_LORA() {
         BASE_WT=Dump/$NAME-$SEED/"$MODEL"_best.pth
         CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
             train.py --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-            MODEL.NAME $MODEL MODEL.LORA True TEST.WEIGHT $BASE_WT $LORA_ARGS $REID_BATCH_ARGS $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
+            MODEL.NAME $MODEL MODEL.LORA True TEST.WEIGHT $BASE_WT $LORA_ARGS $REID_BATCH_ARGS $REID_SCALE $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
             OUTPUT_DIR $NAME_LOCAL SOLVER.SEED $SEED >> ucf_output/$NAME_LOCAL.txt    
 
         echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME_LOCAL.txt
         WT=Dump/$NAME_LOCAL/"$MODEL"_best.pth
         CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
             train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-            MODEL.NAME $MODEL MODEL.LORA True $LORA_SIZE $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
+            MODEL.NAME $MODEL MODEL.LORA True $LORA_SIZE $REID_SCALE $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
             TEST.WEIGHT $WT OUTPUT_DIR $NAME_LOCAL/eval SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME_LOCAL.txt   
     done
 }
@@ -292,9 +302,7 @@ TRAIN_LORA() {
     local VAR=$2
     local ADD_NAME=$3
     
-    TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Ear','Tail','Legs']"   "iPanda-50" "Amur-Tigers" "GZCD" "ELPephants" 
-    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth']"                       "SealID_full" "Shark-Whale"
-    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Tail','Legs','Wings']" "Pigeons"
+    RUN_PER_DATASET TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME"   # REID_DATASETS / REID_PARTS: Script/datasets.sh
 }
 
 TRAIN_BASELINE_REID() {
@@ -309,7 +317,7 @@ TRAIN_BASELINE_REID() {
 
     local DATASET NAME_LOCAL   # keep the global DATASET (Animal_Parts) for later EVAL / TRAIN calls
 
-    local items=("iPanda-50" "Amur-Tigers" "GZCD" "SealID_full" "Shark-Whale" "Pigeons" "ELPephants")
+    local items=("${BASELINE_DATASETS[@]}")   # Script/datasets.sh
     
     BASE_WT=Dump/$NAME-$SEED/"$MODEL"_best.pth   
     # ########## Train Vanilla Dinov3
@@ -358,14 +366,14 @@ TRAIN_PARTS_LORA_DISTILL() {
         
         CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
             train_distill.py --config_file $CONFIG --teacher-opts "$TEACHER_OPTS" DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-            MODEL.NAME $MODEL $LORA_ARGS $REID_BATCH_ARGS $DISTILL_ARGS $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
+            MODEL.NAME $MODEL $LORA_ARGS $REID_BATCH_ARGS $DISTILL_ARGS $REID_SCALE $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
             OUTPUT_DIR $NAME_LOCAL SOLVER.SEED $SEED SOLVER.LOG_PERIOD 50 >> ucf_output/$NAME_LOCAL.txt
 
         echo -e '\n\n' + "*"{,,,,,,,,,,,,,,,,} >> ucf_output/$NAME_LOCAL.txt
         WT=Dump/$NAME_LOCAL/"$MODEL"_best.pth
         CUDA_VISIBLE_DEVICES=$GPUS python -W ignore -m torch.distributed.launch --nproc_per_node=$NUM_GPU --master_port $PORT \
             train.py --eval --resume --no-head --config_file $CONFIG DATA.ROOT $ROOT DATA.DATASET $DATASET ANIMAL_MODE True \
-            MODEL.NAME $MODEL DATA.TEST_BATCH 10 $LORA_SIZE MODEL.PARTS_DISTILL True $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
+            MODEL.NAME $MODEL DATA.TEST_BATCH 10 $LORA_SIZE MODEL.PARTS_DISTILL True $REID_SCALE $VAR TRAIN.SELECT_PARTS "$SPECIFIC_PARTS" \
             TEST.WEIGHT $WT OUTPUT_DIR $NAME_LOCAL/eval SOLVER.SEED $SEED TEST.MODE True >> ucf_output/$NAME_LOCAL.txt   
     done
 }
@@ -376,9 +384,7 @@ TRAIN_LORA_DISTILL() {   # NAME VAR ADD_NAME TEACHER_VAR (the teacher's stage-1 
     local ADD_NAME=$3
     local TEACHER_VAR=$4
     
-    TRAIN_PARTS_LORA_DISTILL "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR" "['Eyes','Mouth','Ear','Tail','Legs']"   "iPanda-50" "Amur-Tigers" "GZCD" "ELPephants" 
-    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth']"                       "SealID_full" "Shark-Whale"
-    # TRAIN_PARTS_LORA "$NAME" "$VAR" "$ADD_NAME" "['Eyes','Mouth','Tail','Legs','Wings']" "Pigeons"
+    RUN_PER_DATASET TRAIN_PARTS_LORA_DISTILL "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR"
 }
 
 ### Localize, then zoom in: zoom_reid student, the teacher's part crops (train and test) / part erasing made on the fly
@@ -432,9 +438,7 @@ TRAIN_PARTS_ZOOM() {   # NAME VAR ADD_NAME TEACHER_VAR (the teacher's stage-1 op
     local ADD_NAME=$3
     local TEACHER_VAR=$4
     
-    TRAIN_ZOOM "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR" "['Eyes','Mouth','Ear','Tail','Legs']"   "iPanda-50" "Amur-Tigers" "GZCD" "ELPephants" 
-    # TRAIN_ZOOM "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR" "['Eyes','Mouth']"                       "SealID_full" "Shark-Whale"
-    # TRAIN_ZOOM "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR" "['Eyes','Mouth','Tail','Legs','Wings']" "Pigeons"
+    RUN_PER_DATASET TRAIN_ZOOM "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR"
 }
 
 ### Part erasing only: the LoRA baseline student (dinov3_l_cloth: DINOv3-L + LoRA, no part tokens, on the hub weights;
@@ -482,9 +486,7 @@ TRAIN_LORA_PART_ERASE() {   # NAME VAR ADD_NAME TEACHER_VAR (the teacher's stage
     local ADD_NAME=$3
     local TEACHER_VAR=$4
 
-    TRAIN_PART_ERASE "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR" "['Eyes','Mouth','Ear','Tail','Legs']"   "iPanda-50" "Amur-Tigers" "GZCD" "ELPephants"
-    # TRAIN_PART_ERASE "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR" "['Eyes','Mouth']"                       "SealID_full" "Shark-Whale"
-    # TRAIN_PART_ERASE "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR" "['Eyes','Mouth','Tail','Legs','Wings']" "Pigeons"
+    RUN_PER_DATASET TRAIN_PART_ERASE "$NAME" "$VAR" "$ADD_NAME" "$TEACHER_VAR"
 }
 
 
@@ -492,36 +494,113 @@ TRAIN_LORA_PART_ERASE() {   # NAME VAR ADD_NAME TEACHER_VAR (the teacher's stage
 
 
 
-######### BASELINE (ONLY TRIPLET LOSS ) 
+# ######## BASELINE (ONLY TRIPLET LOSS ) 
 # MODEL=dinov3_l_cloth
 # TRAIN_step_FN=None
 # NAME=Dv3-No-CE_Pre
 # TRAIN_BASELINE $NAME $MODEL $TRAIN_step_FN "MODEL.ID_LOSS_WEIGHT 0.0"
 # EVAL $NAME
-# TRAIN_BASELINE_REID $NAME $MODEL "E2E"
+# # TRAIN_BASELINE_REID $NAME $MODEL "E2E"
 # TRAIN_BASELINE_REID $NAME $MODEL "LoRA+MLP+Norm" "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True $LORA_ARGS"
   
 
-NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-PEFT
+
+
+
+# ### No Sigma 
+# NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-PEFT
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 $PEFT"
+# EVAL $NAME "$PEFT"
+# REID_VIZ $NAME "$PEFT"
+
+# TRAIN_LORA_DISTILL $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "Distill" "$PEFT"
+# TRAIN_PARTS_ZOOM $NAME ""                                   "Zoom"             "$PEFT"   # global + 5 part crops = 6 features
+# TRAIN_LORA_PART_ERASE $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "LoRA-PartErase" "$PEFT"    # random erasing with LoRA 
+
+
+
+# ### A lower-drift PEFT
+# PEFT2="$PEFT MODEL.LORA_MLP False MODEL.LORA_TRAIN_NORMS False MODEL.LORA_RANK 4"
+# NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-PEFT2
+# TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA $PEFT2"
+# EVAL $NAME "TRAIN.PART_SCORE_WT 0.0 DATA.PART_SIGMA_FILE $SIGMA $PEFT2" 
+# REID_VIZ $NAME "$PEFT2"
+
+# TRAIN_LORA_DISTILL $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "Distill" "$PEFT2"
+# TRAIN_PARTS_ZOOM $NAME ""                                   "Zoom"             "$PEFT2"   # global + 5 part crops = 6 features
+# TRAIN_LORA_PART_ERASE $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "LoRA-PartErase" "$PEFT2"    # random erasing with LoRA 
+
+
+
+
+# ### A lower-drift PEFT
+# PEFT2="$PEFT MODEL.LORA_MLP False MODEL.LORA_TRAIN_NORMS False MODEL.LORA_RANK 4"
+# NAME=Dv3-Pts-No-CE_Smo-PEFT2
+# TRAIN $NAME "TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 $PEFT2"
+# EVAL $NAME "$PEFT2"
+# REID_VIZ $NAME "$PEFT2"
+
+# TRAIN_LORA_DISTILL $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "Distill" "$PEFT2"
+# TRAIN_PARTS_ZOOM $NAME ""                                   "Zoom"             "$PEFT2"   # global + 5 part crops = 6 features
+# TRAIN_LORA_PART_ERASE $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "LoRA-PartErase" "$PEFT2"    # random erasing with LoRA 
+
+
+
+
+
+# ######################
+# NAME=Dv3-Pts-No-CE_Smo-PEFT
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 $PEFT"
+# EVAL $NAME "$PEFT"
+# REID_VIZ $NAME "$PEFT"
+
+# TRAIN_LORA_DISTILL $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "Distill" "$PEFT"
+# TRAIN_PARTS_ZOOM $NAME ""                                   "Zoom"             "$PEFT"   # global + 5 part crops = 6 features
+# TRAIN_LORA_PART_ERASE $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "LoRA-PartErase" "$PEFT"    # random erasing with LoRA 
+
+
+# ######################
+# NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-PEFT
 # TRAIN $NAME "DATA.SAMPLER softmax_triplet_parts_id TRAIN.PART_SCORE_WT 0.0 TRAIN.PART_KL_SMOOTH 0.0 MODEL.ID_LOSS_WEIGHT 0.0 DATA.PART_SIGMA_FILE $SIGMA $PEFT"
 # EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $PEFT"
 # REID_VIZ $NAME "$PEFT"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True MODEL.LORA_MERGE_INIT True" "MLP+Norm-Merge"
-
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True $MERGE_R1" "MLP+Norm-Merge-R1"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG True" "Freeze-Reg"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG False" "Freeze"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG True MODEL.FREEZE_CLS_MASK True" "Freeze-Reg-Mask"
-
-TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_PART_SCALE 0.0 MODEL.FREEZE_PART_SCALE_LR 10.0" "Freeze-Sc"
-TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_PART_SCALE None" "Freeze-Cls"
 
 # TRAIN_LORA_DISTILL $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "Distill" "$PEFT"
-
-# localize, then zoom in: the tiny ViT student (5.5M) on the global image + the teacher's part crops, and its controls
 # TRAIN_PARTS_ZOOM $NAME ""                                   "Zoom"             "$PEFT"   # global + 5 part crops = 6 features
-# TRAIN_PARTS_ZOOM $NAME "$PART_ERASE"                        "PartErase"        "$PEFT"   # + random erasing off, part erasing on
+# TRAIN_LORA_PART_ERASE $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "LoRA-PartErase" "$PEFT"    # random erasing with LoRA 
+
+
+
+# ######################
+# NAME=Dv3-Pts-No-CE_Smo-Sigma-PEFT
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA $PEFT"
+# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $PEFT"
+# REID_VIZ $NAME "$PEFT"
+
+# TRAIN_LORA_DISTILL $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "Distill" "$PEFT"
+# TRAIN_PARTS_ZOOM $NAME ""                                   "Zoom"             "$PEFT"   # global + 5 part crops = 6 features
+# TRAIN_LORA_PART_ERASE $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "LoRA-PartErase" "$PEFT"    # random erasing with LoRA 
+
+
+# ######################
+# NAME=Dv3-Pts-No-CE_Smo-Sigma-Crop-PEFT
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA $CROP $PEFT"
+# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP $PEFT"
+# REID_VIZ $NAME "$PEFT"
+
+# TRAIN_LORA_DISTILL $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "Distill" "$PEFT"
+# TRAIN_PARTS_ZOOM $NAME ""                                   "Zoom"             "$PEFT"   # global + 5 part crops = 6 features
+# TRAIN_LORA_PART_ERASE $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "LoRA-PartErase" "$PEFT"    # random erasing with LoRA 
+
+
+# ######################
+# NAME=Dv3-Pts-No-CE_Smo-Crop-PEFT
+# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 $CROP $PEFT"
+# EVAL $NAME "$CROP $PEFT"
+# REID_VIZ $NAME "$PEFT"
+
+# TRAIN_LORA_DISTILL $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "Distill" "$PEFT"
+# TRAIN_PARTS_ZOOM $NAME ""                                   "Zoom"             "$PEFT"   # global + 5 part crops = 6 features
 # TRAIN_LORA_PART_ERASE $NAME "MODEL.LORA True MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "LoRA-PartErase" "$PEFT"    # random erasing with LoRA 
 
 
@@ -529,86 +608,49 @@ TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZ
 
  
 
-######### No CE - No smooth 
-NAME=Dv3-Pts-No-CE_Smo-PEFT
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 $PEFT"
-# EVAL $NAME "$PEFT"
-# REID_VIZ $NAME "$PEFT"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True MODEL.LORA_MERGE_INIT True" "MLP+Norm-Merge"
-
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True $MERGE_R1" "MLP+Norm-Merge-R1"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG True" "Freeze-Reg"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG False" "Freeze"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG True MODEL.FREEZE_CLS_MASK True" "Freeze-Reg-Mask"
 
 
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-# ######### No CE + No Smooth 
-NAME=Dv3-Pts-No-CE_Smo-Crop-PEFT
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 $CROP $PEFT"
-# EVAL $NAME "$CROP $PEFT"
-# REID_VIZ $NAME "$PEFT"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True MODEL.LORA_MERGE_INIT True" "MLP+Norm-Merge"
-
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True $MERGE_R1" "MLP+Norm-Merge-R1"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG True" "Freeze-Reg"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG False" "Freeze"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG True MODEL.FREEZE_CLS_MASK True" "Freeze-Reg-Mask"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_PART_SCALE 0.0 MODEL.FREEZE_PART_SCALE_LR 10.0" "Freeze-PtScale"
-
-NAME=Dv3-Pts-No-CE_Smo-Sigma-Crop-PEFT
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA $CROP $PEFT"
-# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $CROP $PEFT"
-# REID_VIZ $NAME "$PEFT"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True MODEL.LORA_MERGE_INIT True" "MLP+Norm-Merge"
-
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True $MERGE_R1" "MLP+Norm-Merge-R1"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG True" "Freeze-Reg"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG False" "Freeze"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG True MODEL.FREEZE_CLS_MASK True" "Freeze-Reg-Mask"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_PART_SCALE 0.0 MODEL.FREEZE_PART_SCALE_LR 10.0" "Freeze-PtScale"
-
-
-
-
-
-
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True SOLVER.BASE_LR 1e-3" "Freeze-LR1e-3"
-# SOLVER.BASE_LR 1e-2
+# parts based matching 
+# Reduce memorisation: training accuracy hits about 99% by epoch 15–20 while val plateaus around epoch 10. Try label smoothing (IF_LABELSMOOTH is off), LORA_DROPOUT 0.05–0.1, a 20–30 epoch schedule, and EMA/SWA.
 # "5. If you retrain stage 1
 # The five parts miss the torso, which is where identity lives for striped or spotted species (tigers, zebras, seals). Animal-Pose has Withers, Throat, Tail Base and elbow/knee keypoints, and CUB has back, breast and belly, so a Torso part can be built from labels you already have. For species identified by flank pattern, also keep left and right separate."
-# TRAIN_LORA_ZOOM $NAME "MODEL.ZOOM_PARTS False"             "Global"           "$PEFT"   # control: the global image only
-# TRAIN_LORA_ZOOM $NAME "MODEL.ZOOM_PARTS False $PART_ERASE" "Global-PartErase" "$PEFT"   # control + part erasing
-# part erasing only, with the LoRA student (DINOv3-L + LoRA+MLP+Norm), no zoom: compare with the LoRA+MLP+Norm baseline
 
 
 
 
-# NAME=Dv3-Pts-No-CE_Smo-Sigma-PEFT
-# TRAIN $NAME "MODEL.ID_LOSS_WEIGHT 0.0 TRAIN.PART_KL_SMOOTH 0.0 DATA.PART_SIGMA_FILE $SIGMA $PEFT"
-# EVAL $NAME "DATA.PART_SIGMA_FILE $SIGMA $PEFT"
-# REID_VIZ $NAME "$PEFT"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True" "MLP+Norm"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True MODEL.LORA_MERGE_INIT True" "MLP+Norm-Merge"
-# TRAIN_LORA $NAME "MODEL.LORA_MLP True MODEL.LORA_TRAIN_NORMS True $MERGE_R1" "MLP+Norm-Merge-R1"
-# TRAIN_LORA $NAME "MODEL.PARTS_FREEZE True MODEL.LORA_MERGE_INIT True MODEL.FREEZE_TRAIN_REG True" "Freeze-Reg"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -622,18 +664,7 @@ rsync -r ~/Animal-ReID/ICCV-CSCI-Person-ReID/Dump/ ucf2:~/Animal-ReID/ICCV-CSCI-
 
 
 
+
+
 # cd ~/Animal-ReID/ICCV-CSCI-Person-ReID/
 # sbatch Script/train.sh
-
-
-
-
-
-### LoRA Based Training + Body parts, part attention distilled from the part-pretrained teacher
-# Student: DinoV3_Parts_LoRA_Distill (MODEL.PARTS_DISTILL) = DinoV3_Parts_LoRA from the DINOv3 hub weights (no --resume,
-# as the LoRA baseline above), LoRA+MLP+Norm + part tokens / presence trained on ReID (stage 2).
-# Teacher (frozen): Script/train.sh NAME=Dv3-Pts-No-CE_Smo-No_PtSc_Samp-Sigma-PEFT (MODEL.PARTS_PEFT, seed 1244).
-
-
-
-

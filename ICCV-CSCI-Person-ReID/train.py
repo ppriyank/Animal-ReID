@@ -195,7 +195,7 @@ def add_additional_attributes(cfg, args):
             kwargs['threshold_drop'] = 5    
 
     if cfg.ANIMAL_MODE:
-        kwargs['threshold_drop'] = 15    
+        kwargs['threshold_drop'] = 30 
     if cfg.TRAIN_step_FN:
         import processor.train_fn as train_fn_module
         step_fn = getattr(train_fn_module, cfg.TRAIN_step_FN, None)
